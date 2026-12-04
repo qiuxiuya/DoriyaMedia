@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"doriyamedia/internal/media"
 )
 
 // proxy_range.go: the progressive proxy exists so a source that cannot be
@@ -98,40 +100,62 @@ func parseContentRange(v string) (start, end, total int64, ok bool) {
 	return start, end, total, true
 }
 
-// capsHas reports whether a client capability list ("hevc,av1") contains a name.
-func capsHas(caps, name string) bool {
-	for _, c := range strings.Split(caps, ",") {
-		if strings.EqualFold(strings.TrimSpace(c), name) {
+// The tokens a client may put in its ability list, grouped by what they name.
+// A token outside these groups is ignored: the list is the client's own claim
+// about itself, and an unrecognised claim is one the decision cannot use.
+var (
+	capVideo     = []string{"h264", "h264hi10p", "hevc", "av1", "vp9", "vp8", "mpeg2video", "vc1", "mpeg4", "theora"}
+	capAudio     = []string{"aac", "mp3", "opus", "vorbis", "flac", "alac", "ac3", "eac3", "dts", "truehd", "pcm_s16le"}
+	capContainer = []string{"mp4", "webm", "mkv"}
+)
+
+// parseClientCaps turns the client's capability list into what the decision
+// engine takes. The browser measures itself (see Player.vue's clientCaps) and
+// sends the codecs its own MediaSource and <video> element accept, the audio
+// codecs it can decode, the container families it can demux, and the marker
+// "complete" when that list is the whole answer rather than a codec or two it
+// happened to check.
+//
+// An empty or unrecognisable list yields the zero value — "the client said
+// nothing" — and every per-family table in media/decision.go keeps its verdict,
+// so an older page changes nothing.
+func parseClientCaps(caps string) media.ClientCaps {
+	if strings.TrimSpace(caps) == "" {
+		return media.ClientCaps{}
+	}
+	var c media.ClientCaps
+	add := func(dst *map[string]bool, name string) {
+		if *dst == nil {
+			*dst = map[string]bool{}
+		}
+		(*dst)[name] = true
+	}
+	for _, tok := range strings.Split(caps, ",") {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		switch {
+		case tok == "":
+			continue
+		case tok == "complete":
+			c.Complete = true
+		case contains(capVideo, tok):
+			add(&c.Video, tok)
+		case contains(capAudio, tok):
+			add(&c.Audio, tok)
+		case contains(capContainer, tok):
+			add(&c.Containers, tok)
+		}
+	}
+	return c
+}
+
+// contains reports whether a token list holds one value (case-insensitive).
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
 			return true
 		}
 	}
 	return false
-}
-
-// audioReports are the audio codecs a client is allowed to vouch for, named the
-// way ffprobe names them. The tables in media/decision.go cover what every
-// browser of that family plays; these are the ones that depend on the machine
-// rather than the browser — AC-3/E-AC-3/DTS decoders live in the OS, so Windows
-// and Android usually have them and Linux usually does not.
-var audioReports = []string{"ac3", "eac3", "dts", "truehd", "flac", "opus", "vorbis", "alac", "aac", "mp3"}
-
-// reportedAudio reads those tokens out of a capability list ("hevc,eac3"). An
-// empty or irrelevant list returns nil — "the client said nothing" — which leaves
-// every table verdict exactly as it was.
-func reportedAudio(caps string) map[string]bool {
-	if strings.TrimSpace(caps) == "" {
-		return nil
-	}
-	var out map[string]bool
-	for _, name := range audioReports {
-		if capsHas(caps, name) {
-			if out == nil {
-				out = map[string]bool{}
-			}
-			out[name] = true
-		}
-	}
-	return out
 }
 
 // proxyRemote streams an upstream response, keeping range semantics honest.

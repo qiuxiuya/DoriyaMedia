@@ -14,6 +14,70 @@ const (
 	ClientFirefox ClientKind = "firefox" // no HEVC
 )
 
+// ClientCaps is what a client measured about its own playback stack, rather
+// than what its User-Agent implies. A browser answers by asking MediaSource and
+// its own <video> element about concrete codec strings: whether a given machine
+// has, say, a hardware HEVC decoder is a property of the OS and the hardware,
+// not of the browser's name, and the per-family tables below can only guess.
+//
+// A report is trusted as written. When Complete is set, the client measured its
+// video, audio and container support and the three sets are the whole answer;
+// when it is not set, the client only vouched for a codec or two (an older page)
+// and those are used to widen the family tables without narrowing them.
+type ClientCaps struct {
+	// Complete is the client's own statement that Video/Audio/Containers are the
+	// whole answer for it, not a single codec it happened to check.
+	Complete bool
+	// Video / Audio are ffprobe codec names the client can decode. "h264hi10p"
+	// names 10-bit H.264, which has no separate ffprobe name but needs one.
+	Video map[string]bool
+	Audio map[string]bool
+	// Containers are the container families the client can demux straight from a
+	// progressive URL: "mp4", "webm", "mkv".
+	Containers map[string]bool
+}
+
+// videoOK reports whether the client can decode a video codec (an ffprobe name,
+// or "h264hi10p" for 10-bit H.264). A complete report stands alone; a partial
+// one only ever widens the family's table.
+func (c ClientCaps) videoOK(client ClientKind, codec string) bool {
+	if codec == "" {
+		return false
+	}
+	if c.Complete {
+		return c.Video[codec]
+	}
+	return familyVideo(client)[codec] || c.Video[codec]
+}
+
+// audioOK is videoOK for audio.
+func (c ClientCaps) audioOK(client ClientKind, codec string) bool {
+	if codec == "" {
+		return true // a file with no audio needs no decoder
+	}
+	if c.Complete {
+		return c.Audio[codec]
+	}
+	return familyAudio(client)[codec] || c.Audio[codec]
+}
+
+// containerOK reports whether the client can demux a container family ("mp4",
+// "webm", "mkv").
+//
+// Unlike the codec checks this never narrows to a complete report: whether a
+// browser demuxes Matroska is a property of the browser family (Chromium does,
+// Safari and Firefox do not), and the element's own canPlayType often answers a
+// false negative for it — Chromium demuxes MKV in <video> without advertising
+// the type. So the family table stands and the client's report can only widen
+// it. An empty (unknown) family is never a match; callers treat that as
+// "cannot tell" and fall back to the extension.
+func (c ClientCaps) containerOK(client ClientKind, family string) bool {
+	if family == "" {
+		return false
+	}
+	return familyContainers(client)[family] || c.Containers[family]
+}
+
 // DetectClient maps a User-Agent to a capability class.
 func DetectClient(ua string) ClientKind {
 	ua = strings.ToLower(ua)
@@ -75,14 +139,57 @@ type DecisionAlt struct {
 	MimeType string `json:"mime_type,omitempty"`
 }
 
+// The per-family tables are the fallback for a client that did not measure
+// itself. They are deliberately broad — a modern browser of each family plays
+// all of these — because a *complete* client report (see ClientCaps) overrides
+// them entirely; these only matter for a page too old to have sent one, and a
+// table that was too narrow there would refuse files that actually play.
 var (
-	safariVideo  = map[string]bool{"h264": true, "hevc": true}
+	safariVideo  = map[string]bool{"h264": true, "hevc": true, "av1": true}
 	safariAudio  = map[string]bool{"aac": true, "mp3": true, "flac": true, "alac": true}
 	chromeVideo  = map[string]bool{"h264": true, "hevc": true, "av1": true, "vp9": true, "vp8": true}
 	chromeAudio  = map[string]bool{"aac": true, "mp3": true, "opus": true, "vorbis": true, "flac": true}
 	firefoxVideo = map[string]bool{"h264": true, "vp9": true, "vp8": true, "av1": true}
 	firefoxAudio = map[string]bool{"aac": true, "mp3": true, "opus": true, "vorbis": true, "flac": true}
+
+	// Container families each client family can demux from a progressive URL.
+	safariContainers  = map[string]bool{"mp4": true}
+	chromeContainers  = map[string]bool{"mp4": true, "webm": true, "mkv": true}
+	firefoxContainers = map[string]bool{"mp4": true, "webm": true}
 )
+
+func familyVideo(client ClientKind) map[string]bool {
+	switch client {
+	case ClientSafari:
+		return safariVideo
+	case ClientFirefox:
+		return firefoxVideo
+	default:
+		return chromeVideo
+	}
+}
+
+func familyAudio(client ClientKind) map[string]bool {
+	switch client {
+	case ClientSafari:
+		return safariAudio
+	case ClientFirefox:
+		return firefoxAudio
+	default:
+		return chromeAudio
+	}
+}
+
+func familyContainers(client ClientKind) map[string]bool {
+	switch client {
+	case ClientSafari:
+		return safariContainers
+	case ClientFirefox:
+		return firefoxContainers
+	default:
+		return chromeContainers
+	}
+}
 
 // mp4-family tokens as reported by ffprobe format_name
 var mp4Family = map[string]bool{"mov": true, "mp4": true, "m4a": true, "m4v": true, "mj2": true, "3gp": true, "3g2": true}
@@ -99,46 +206,68 @@ func containerTokens(formatName string) []string {
 	return out
 }
 
-// knownContainerExt reports whether a file extension names a container that can
-// be matchable without trusting ffprobe's format_name.
+// containerFamily maps an ffprobe format_name to the family the client tables
+// are keyed on — "mp4", "webm" or "mkv" — or "" when it names none of them.
 //
 // ffprobe's shallow window (-probesize/-analyzeduration) can return the stream
 // list of a cold cloud file while format_name is still empty — that field lives
-// in the moov box, which a short read may not reach. Deciding "container not
-// supported" from a missing format_name turned such a file into an HLS remux on
-// the first play and a direct play on the second, purely because the source had
-// warmed up by then.
-func knownContainerExt(ext string) bool {
-	switch ext {
-	case ".mp4", ".m4v", ".mov", ".mkv", ".webm":
-		return true
-	}
-	return false
-}
-
-// containerUndecided reports that ffprobe could not name the container. Callers
-// must not read that as "unsupported": a container is only rejected when it is
-// positively known to be something else.
-func containerUndecided(formatName string) bool {
-	return strings.TrimSpace(formatName) == ""
-}
-
-func containerMatches(formatName string, allowWebM bool) bool {
-	found := false
+// in the moov box, which a short read may not reach. Callers must not read that
+// as "unsupported": a container is only rejected when it is positively known to
+// be something the client cannot demux, and the extension is the fallback then
+// (see extFamily). Deciding from a missing format_name turned such a file into an
+// HLS remux on the first play and a direct play on the second, purely because
+// the source had warmed up by then.
+func containerFamily(formatName string) string {
+	// ffprobe names a WebM file "matroska,webm" and an MKV "matroska"; the plain
+	// "webm" token is the one that tells them apart, so it is looked for over the
+	// whole list rather than decided by the first token seen.
+	mp4, webm, mkv := false, false, false
 	for _, t := range containerTokens(formatName) {
-		if mp4Family[t] {
-			found = true
-			break
-		}
-		if allowWebM && (t == "webm" || t == "matroska") {
-			// only plain webm (vp9/av1) counts; matroska alone is not webm
-			if t == "webm" {
-				found = true
-				break
-			}
+		switch {
+		case t == "webm":
+			webm = true
+		case mp4Family[t]:
+			mp4 = true
+		case t == "matroska":
+			mkv = true
 		}
 	}
-	return found
+	switch {
+	case mp4:
+		return "mp4"
+	case webm:
+		return "webm"
+	case mkv:
+		return "mkv"
+	}
+	return ""
+}
+
+// extFamily maps a file extension to the same families, for when the probe could
+// not name the container.
+func extFamily(ext string) string {
+	switch ext {
+	case ".mp4", ".m4v", ".mov", ".m4a", ".3gp", ".3g2":
+		return "mp4"
+	case ".webm":
+		return "webm"
+	case ".mkv":
+		return "mkv"
+	}
+	return ""
+}
+
+// containerLabel spells a family for the reason shown to the viewer.
+func containerLabel(family string) string {
+	switch family {
+	case "mp4":
+		return "MP4"
+	case "webm":
+		return "WebM"
+	case "mkv":
+		return "MKV"
+	}
+	return family
 }
 
 // extOf returns lowercase extension (with dot) of a path/URL.
@@ -153,116 +282,83 @@ func extOf(path string) string {
 	return ""
 }
 
+// containerUndecided reports that ffprobe could not name the container. Callers
+// must not read that as "unsupported": see containerFamily.
+func containerUndecided(formatName string) bool {
+	return strings.TrimSpace(formatName) == ""
+}
+
+// videoCodecKey is the codec token the client reports and the decision compares
+// against: ffprobe's name, except that 10-bit H.264 (Hi10P) gets its own key
+// because no consumer hardware path decodes it and every "h264" report would
+// otherwise look like a yes.
+func videoCodecKey(v *ProbeStream) string {
+	if v == nil {
+		return ""
+	}
+	if v.CodecName == "h264" && strings.Contains(strings.ToLower(v.Profile), "10") {
+		return "h264hi10p"
+	}
+	return v.CodecName
+}
+
 // CanDirectPlay checks whether the probe is playable natively by the client
 // straight from a progressive URL (no server-side work).
 //
-// reportedAudio is what the client said it can decode (ffprobe codec names), or
-// nil when it said nothing. A report only ever widens the answer: AC-3/E-AC-3/DTS
-// live in the OS on Windows and Android and nowhere on Linux, so which of them a
-// browser plays is a property of the machine, not of the browser's name — and the
-// audio tables below can only ever guess. Codecs the client did not mention keep
-// the table's verdict, so an older client changes nothing.
-func CanDirectPlay(probe *Probe, path string, client ClientKind, reportedAudio map[string]bool) (bool, string) {
+// caps is what the client measured about itself: the codecs and containers its
+// own playback stack handles, so a machine with (or without) a hardware decoder
+// is answered from what it actually reported rather than from its browser's
+// name. A complete report replaces the per-family tables; a partial one only
+// widens them; an empty one leaves them exactly as they were, so an older client
+// changes nothing.
+func CanDirectPlay(probe *Probe, path string, client ClientKind, caps ClientCaps) (bool, string) {
 	if probe == nil || probe.Video() == nil {
 		return false, "无法识别视频流"
 	}
 	ext := extOf(path)
 
-	// An undecided container is not an unsupported one. A shallow ffprobe pass on
-	// a cold cloud file often returns the streams while format_name is still
-	// empty; rejecting on that made the same episode remux on the first play and
-	// direct-play on the second. Fall back to the extension when the probe could
-	// not name the container.
-	containerKnown := !containerUndecided(probe.Format.FormatName)
-	if !containerKnown && !knownContainerExt(ext) {
+	// The container's family, from ffprobe when it named one and from the
+	// extension when it could not. An undecided container is not an unsupported
+	// one — a shallow probe of a cold cloud file returns the streams while
+	// format_name is still empty — so the extension is the honest fallback, and
+	// only a family positively known to be unsupported is refused.
+	family := containerFamily(probe.Format.FormatName)
+	if family == "" {
+		family = extFamily(ext)
+	}
+	if family == "" {
 		return false, "容器未知,且扩展名不足以判断能否直连"
 	}
-
-	switch client {
-	case ClientSafari:
-		if ext != ".mp4" && ext != ".m4v" && ext != ".mov" {
-			return false, "Safari 仅支持 MP4/MOV 直连"
-		}
-		if containerKnown && !containerMatches(probe.Format.FormatName, false) {
-			return false, "容器不是 MP4"
-		}
-	case ClientChrome:
-		// Chromium ≥110 demuxes Matroska in <video> (Edge shipped it even
-		// earlier). Whether the codec inside actually decodes (HEVC needs an
-		// OS/extension decoder) is re-checked client-side — the player falls
-		// back to cloud transcode automatically when it can't.
-		if containerKnown && !containerMatches(probe.Format.FormatName, true) && ext != ".mkv" {
-			return false, "容器不支持直连"
-		}
-	case ClientFirefox:
-		if ext != ".mp4" && ext != ".webm" {
-			return false, "Firefox 直连仅支持 MP4/WebM"
-		}
+	if !caps.containerOK(client, family) {
+		return false, "容器 " + containerLabel(family) + " 不支持直连"
 	}
 
 	v := probe.Video()
-	var videoOK, audioOK bool
-	var audioFail string
 
-	// audioPlayable: the codec table's answer, unless the client itself said it
-	// can decode this one.
-	audioPlayable := func(table map[string]bool, codec string) bool {
-		return table[codec] || reportedAudio[codec]
+	// Dolby Vision Profile 5 is a cross-compatible base layer no progressive
+	// player decodes from the file's own sample entry; it needs a remux. This is
+	// a property of the stream, so it holds whatever the client reported.
+	if v.CodecName == "hevc" && v.DVProfile() == 5 {
+		return false, "杜比视界 Profile 5 需转封装"
 	}
 
-	// 10-bit H.264 (Hi10P) has no consumer hardware decode path — no client
-	// can direct-play it; everything else is gated per client below.
-	if v != nil && v.CodecName == "h264" && strings.Contains(strings.ToLower(v.Profile), "10") {
-		return false, "10bit H.264(Hi10P)没有硬件解码路径"
-	}
-
-	switch client {
-	case ClientSafari:
-		if v.CodecName == "hevc" {
-			if p := v.DVProfile(); p == 5 {
-				return false, "杜比视界 Profile 5 需转封装"
-			}
-			if strings.EqualFold(v.CodecTagString, "hev1") {
-				return false, "HEVC 编码标签为 hev1,Safari 需要 hvc1"
-			}
-			videoOK = true
-		} else {
-			videoOK = safariVideo[v.CodecName]
-		}
-		if a := firstAudio(probe); a != nil {
-			audioOK = audioPlayable(safariAudio, a.CodecName)
-			if !audioOK {
-				audioFail = "音频 " + strings.ToUpper(a.CodecName) + " iOS 不支持"
-			}
-		} else {
-			audioOK = true // video-only file
-		}
-	case ClientChrome:
-		videoOK = chromeVideo[v.CodecName]
-		if a := firstAudio(probe); a != nil {
-			audioOK = audioPlayable(chromeAudio, a.CodecName)
-			if !audioOK {
-				audioFail = "音频 " + strings.ToUpper(a.CodecName) + " 不支持"
-			}
-		} else {
-			audioOK = true
-		}
-	case ClientFirefox:
-		videoOK = firefoxVideo[v.CodecName]
-		if a := firstAudio(probe); a != nil {
-			audioOK = audioPlayable(firefoxAudio, a.CodecName)
-			if !audioOK {
-				audioFail = "音频 " + strings.ToUpper(a.CodecName) + " 不支持"
-			}
-		} else {
-			audioOK = true
-		}
-	}
-	if !videoOK {
+	if !caps.videoOK(client, videoCodecKey(v)) {
 		return false, fmt.Sprintf("视频编码 %s 不支持直连", strings.ToUpper(v.CodecName))
 	}
-	if !audioOK {
-		return false, audioFail
+
+	// Safari will not take a hev1 sample entry in a progressive file, only hvc1.
+	// This is a fact about the file, not about the machine, so it holds whatever
+	// the client reported: the client's own probe only ever asked about hvc1, so
+	// a "hevc: yes" says nothing about hev1.
+	if client == ClientSafari && v.CodecName == "hevc" &&
+		strings.EqualFold(v.CodecTagString, "hev1") {
+		return false, "HEVC 编码标签为 hev1,Safari 需要 hvc1"
+	}
+
+	if a := firstAudio(probe); a != nil {
+		if !caps.audioOK(client, a.CodecName) {
+			return false, "音频 " + strings.ToUpper(a.CodecName) + " 不支持直连"
+		}
 	}
 	return true, ""
 }
@@ -278,22 +374,32 @@ func CanDirectPlay(probe *Probe, path string, client ClientKind, reportedAudio m
 // decode HEVC carried in MPEG-TS: the copy plays audio with no picture at all.
 // With the session packager on, the copy is fMP4 with an hvc1 sample entry, which
 // is what Apple actually wants — and what a browser may support too, which is why
-// an MSE client is allowed to copy HEVC when it says its MediaSource handles it
-// (caps.HEVC). Without that report the safe answer stays "cannot play here".
-func hlsVideoCopyOK(v *ProbeStream, client ClientKind, appleHEVCCopy, clientHEVC bool) bool {
+// an MSE client is allowed to copy HEVC when it says its MediaSource handles it.
+// Without that report the safe answer stays "cannot play here" for non-Apple
+// clients; Apple keeps its server-side flag until the client measures itself.
+func hlsVideoCopyOK(v *ProbeStream, client ClientKind, appleHEVCCopy bool, caps ClientCaps) bool {
 	if v == nil {
 		return false
 	}
 	switch v.CodecName {
 	case "h264":
-		// "High 10" / "Main 10" profiles are 10-bit — not playable via MSE
-		return !strings.Contains(strings.ToLower(v.Profile), "10")
+		// "High 10" / "Main 10" profiles are 10-bit (key "h264hi10p") — not
+		// playable via MSE, and not worth copying for anyone.
+		if videoCodecKey(v) != "h264" {
+			return false
+		}
+		return caps.videoOK(client, "h264")
 	case "hevc":
 		if client == ClientSafari {
+			// A Safari client that measured itself and answered "no HEVC" is
+			// believed; otherwise the server-side device flag decides.
+			if caps.Complete && !caps.Video["hevc"] {
+				return false
+			}
 			return appleHEVCCopy
 		}
-		// Other clients only copy HEVC fMP4 if they reported the capability.
-		return clientHEVC
+		// Other clients copy HEVC fMP4 only if their own stack handles it.
+		return caps.videoOK(client, "hevc")
 	}
 	return false
 }
@@ -333,22 +439,12 @@ type DecideOptions struct {
 	// AppleHEVCCopy allows copying HEVC into MPEG-TS for Apple clients. Off by
 	// default: Apple's HLS stack does not decode HEVC from MPEG-TS, so such a
 	// stream plays audio with no picture. Turn it on only for a device verified
-	// to play HEVC-in-TS.
+	// to play HEVC-in-TS. A Safari client that measured itself overrides it.
 	AppleHEVCCopy bool
-	// ClientHEVC is the client's own report that its playback stack handles HEVC.
-	// A browser answers this by asking MediaSource about an hvc1 codec string, so
-	// a machine with hardware HEVC support copies instead of transcoding; without
-	// the report nothing changes.
-	ClientHEVC bool
-	// ClientNoHEVC is the opposite report: the client looked and cannot play HEVC.
-	// The codec tables assume a browser can, which is wrong on plenty of machines,
-	// and handing such a client a stream it cannot decode just looks broken. So a
-	// negative report rules out both direct play and copying.
-	ClientNoHEVC bool
-	// ClientAudio is the set of audio codecs the client reported it can decode
-	// (ffprobe names, e.g. "eac3"). It only ever widens direct play; see
-	// CanDirectPlay.
-	ClientAudio map[string]bool
+	// Caps is what the client measured about its own playback stack (video and
+	// audio codecs, container families). It replaces the per-family tables when
+	// Complete, widens them when partial, and leaves them alone when zero.
+	Caps ClientCaps
 	// MultiPart marks a file whose media is several upstream streams that have
 	// to be muxed together (bilibili DASH: the picture and the sound live at two
 	// URLs). Direct play and proxying are both impossible for such a file — the
@@ -372,17 +468,10 @@ func Decide(probe *Probe, path string, client ClientKind, opts DecideOptions) *D
 	return d
 }
 
-// canDirectPlay is CanDirectPlay plus the client's own report: a client that
-// examined itself and found no HEVC decoder must not be handed HEVC just because
-// the generic codec table assumes browsers cope.
+// canDirectPlay is the decision's view of CanDirectPlay: the client's measured
+// capabilities are already inside CanDirectPlay, so this only forwards.
 func canDirectPlay(probe *Probe, path string, client ClientKind, opts DecideOptions) (bool, string) {
-	can, why := CanDirectPlay(probe, path, client, opts.ClientAudio)
-	if can && opts.ClientNoHEVC {
-		if v := probe.Video(); v != nil && v.CodecName == "hevc" {
-			return false, "客户端自报不支持 HEVC"
-		}
-	}
-	return can, why
+	return CanDirectPlay(probe, path, client, opts.Caps)
 }
 
 // fallbackPlan lists the strategies a client may try after the primary one fails,
@@ -418,7 +507,7 @@ func fallbackPlan(probe *Probe, path string, client ClientKind, opts DecideOptio
 			out = append(out, "proxy")
 		}
 	}
-	if primary.Mode != "remux" && hlsVideoCopyOK(probe.Video(), client, opts.AppleHEVCCopy, opts.ClientHEVC) {
+	if primary.Mode != "remux" && hlsVideoCopyOK(probe.Video(), client, opts.AppleHEVCCopy, opts.Caps) {
 		out = append(out, "remux")
 	}
 	return out
@@ -467,7 +556,7 @@ func decide(probe *Probe, path string, client ClientKind, opts DecideOptions) *D
 		// (AV1 / VP9 / MPEG-2 / 10-bit H.264 …) the copy would play audio over a
 		// black picture — and with video re-encoding off the table, the honest
 		// answer is that this file cannot be played here at all.
-		if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.ClientHEVC) {
+		if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.Caps) {
 			d.Mode, d.Kind, d.Reason = "remux", "hls", "手动指定转封装"
 			return d
 		}
@@ -487,7 +576,7 @@ func decide(probe *Probe, path string, client ClientKind, opts DecideOptions) *D
 		// no URL to play directly and no URL to proxy: both would give the client
 		// a video-only stream. Muxing them is the only mode that can work, and
 		// the client still has to be able to decode the copy.
-		if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.ClientHEVC) {
+		if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.Caps) {
 			d.Mode, d.Kind = "remux", "hls"
 			d.Reason = "源的音视频是两条流(DASH),服务端合流为 HLS(视频流直拷)"
 			return d
@@ -512,7 +601,7 @@ func decide(probe *Probe, path string, client ClientKind, opts DecideOptions) *D
 
 	// Video copy is only possible when the client's HLS stack can actually
 	// decode the copied stream; without that there is nothing left to offer.
-	if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.ClientHEVC) {
+	if hlsVideoCopyOK(v, client, opts.AppleHEVCCopy, opts.Caps) {
 		d.Mode, d.Kind = "remux", "hls"
 		d.Reason = why + " → HLS 转封装(视频流直拷)"
 		return d

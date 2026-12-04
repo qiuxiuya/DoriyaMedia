@@ -134,17 +134,12 @@ func (s *Server) playFile(w http.ResponseWriter, r *http.Request, file *models.M
 		// session packager produces; without it, Apple gets MPEG-TS it cannot
 		// decode (audio, no picture) — so the packager implies the copy is allowed.
 		AppleHEVCCopy: s.Cfg.Playback.AppleHEVCCopy || s.Cfg.Playback.HLSSessionPackager,
-		// A browser says whether its MediaSource handles HEVC. Honouring that lets
-		// a machine with hardware support copy instead of transcoding — but only
-		// with the packager on, since the copy has to be fMP4 to be playable.
-		ClientHEVC: capsHas(r.URL.Query().Get("caps"), "hevc") && s.Cfg.Playback.HLSSessionPackager,
-		// The same report, negative: this browser looked and cannot play HEVC, so
-		// neither direct play nor copying is on offer for it.
-		ClientNoHEVC: capsHas(r.URL.Query().Get("caps"), "nohevc"),
-		// The client's own audio report, if it made one: a codec the machine says
-		// it can decode is allowed to direct-play even where the server's tables
-		// guessed otherwise. Absent tokens keep the tables' verdict.
-		ClientAudio: reportedAudio(r.URL.Query().Get("caps")),
+		// What the browser measured about its own playback stack: the codecs and
+		// container families it handles, whether it can decode HEVC at all, and
+		// the audio codecs the OS decodes here. A complete report decides on its
+		// own; a partial one widens the per-family tables; an absent one leaves
+		// them alone (see media.ClientCaps).
+		Caps: parseClientCaps(r.URL.Query().Get("caps")),
 		// The source hands out the picture and the sound separately, so the only
 		// mode that can work is a server-side mux.
 		MultiPart: multiPart,

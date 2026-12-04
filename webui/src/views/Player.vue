@@ -1182,40 +1182,86 @@ function unplayable() {
   return true
 }
 
-// Ask the browser what it can actually decode, rather than assuming. A machine
-// with hardware HEVC support answers yes, and the server then copies the video
-// instead of refusing the file; a machine that answers no is never handed HEVC it
-// would only fail to decode. The report is a result either way, because
-// "no answer" means "unknown" and must keep the old behaviour.
-//
-// Audio is asked the same way, for the same reason: AC-3, E-AC-3 and DTS are
-// decoded by the operating system rather than the browser, so the server's codec
-// tables can only guess — Windows and Android usually have those decoders, Linux
-// usually does not, and the two look identical from the server. A codec reported
-// here may play direct; one that is not mentioned keeps the table's verdict
-// (which is usually "remux it so there is sound").
+/*
+ * Ask the browser what it can actually decode, rather than assuming from its
+ * User-Agent. The server used to hold a hand-written table per browser family
+ * (Safari likes hvc1, Chrome demuxes Matroska, Firefox has no HEVC …), but what
+ * a machine can really play depends on its OS, its GPU and its extensions far
+ * more than on its browser's name: whether a given box has a hardware HEVC
+ * decoder, or an AC-3 decoder at all, is not something any table can know.
+ *
+ * So the page measures itself and reports the result. The server then decides
+ * from what the client said, falling back to its family tables only for a page
+ * too old to have said anything.
+ *
+ * The report covers three things, and the marker "complete" tells the server the
+ * list is the whole answer rather than a single codec checked once:
+ *
+ *   video      ffprobe names its MediaSource or its <video> element accepts
+ *   audio      the same, for the audio codecs that live in the OS (AC-3/E-AC-3/
+ *              DTS/TrueHD) as well as the usual AAC/MP3/Opus
+ *   containers the container families the element will demux from a file URL
+ *
+ * A codec the page reports may play direct (or be copied into HLS); one that is
+ * missing is one this machine cannot handle, and the server says so honestly
+ * instead of handing over a stream that would fail. "No answer" — an exception,
+ * an ancient browser — means "unknown", and every server-side table keeps its
+ * verdict exactly as it was.
+ */
+
+// Audio codecs, keyed by the ffprobe name the server compares against, with the
+// media types the element answers for.
 const AUDIO_CAPS = [
-  ['ac3', ['ac-3']],
-  ['eac3', ['ec-3']],
-  ['dts', ['dtsc', 'dtsh', 'dtsl', 'dtse', 'dtsx']],
-  ['truehd', ['mlpa']],
-  ['flac', ['flac']],
-  ['opus', ['opus']],
-  ['vorbis', ['vorbis']],
+  ['aac', ['audio/mp4; codecs="mp4a.40.2"', 'audio/aac']],
+  ['mp3', ['audio/mpeg']],
+  ['opus', ['audio/webm; codecs="opus"', 'audio/ogg; codecs="opus"']],
+  ['vorbis', ['audio/webm; codecs="vorbis"', 'audio/ogg; codecs="vorbis"']],
+  ['flac', ['audio/ogg; codecs="flac"', 'audio/flac', 'audio/mp4; codecs="flac"']],
+  ['alac', ['audio/mp4; codecs="alac"']],
+  ['ac3', ['audio/mp4; codecs="ac-3"', 'audio/ac3']],
+  ['eac3', ['audio/mp4; codecs="ec-3"']],
+  ['dts', ['audio/mp4; codecs="dtsc"', 'audio/mp4; codecs="dtsh"',
+    'audio/mp4; codecs="dtsl"', 'audio/mp4; codecs="dtse"', 'audio/mp4; codecs="dtsx"']],
+  ['truehd', ['audio/mp4; codecs="mlpa"']],
+]
+
+// Video codecs: the ffprobe name, the MP4 type to test, and the WebM one ('' when
+// there is none). 10-bit H.264 (Hi10P) is deliberately absent — no test can ask
+// for it, and no consumer hardware path decodes it, so not reporting "h264hi10p"
+// is the honest answer.
+const VIDEO_CAPS = [
+  ['h264', 'video/mp4; codecs="avc1.42E01E"', ''],
+  ['hevc', 'video/mp4; codecs="hvc1.1.6.L123.B0"', ''],
+  ['av1', 'video/mp4; codecs="av01.0.04M.08"', 'video/webm; codecs="av01.0.04M.08"'],
+  ['vp9', 'video/mp4; codecs="vp09.00.10.08"', 'video/webm; codecs="vp9"'],
+  ['vp8', '', 'video/webm; codecs="vp8"'],
 ]
 
 const clientCaps = (() => {
   try {
-    if (typeof MediaSource === 'undefined' || !MediaSource.isTypeSupported) return ''
-    const caps = []
-    const hevc = [
-      'video/mp4; codecs="hvc1.1.6.L123.B0"', // Main
-      'video/mp4; codecs="hvc1.2.4.L153.B0"', // Main 10
-    ].some((t) => MediaSource.isTypeSupported(t))
-    caps.push(hevc ? 'hevc' : 'nohevc')
-    for (const [name, codecs] of AUDIO_CAPS) {
-      if (codecs.some((c) => MediaSource.isTypeSupported(`audio/mp4; codecs="${c}"`))) caps.push(name)
+    if (typeof document === 'undefined') return ''
+    const probe = document.createElement('video')
+    // Either stack counts: a native <video> demux/decoder, or MSE (which is what
+    // hls.js plays through). A codec only one of them accepts is still playable
+    // here, so the two are OR-ed together.
+    const mse = (t) => {
+      try { return typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported && MediaSource.isTypeSupported(t) } catch { return false }
     }
+    const native = (t) => { try { return probe.canPlayType(t) !== '' } catch { return false } }
+    const ok = (...types) => types.some((t) => t && (native(t) || mse(t)))
+
+    const caps = ['complete']
+    for (const [name, mp4, webm] of VIDEO_CAPS) {
+      if (ok(mp4, webm)) caps.push(name)
+    }
+    for (const [name, types] of AUDIO_CAPS) {
+      if (ok(...types)) caps.push(name)
+    }
+    // Containers, tested the way the element would be handed them: a progressive
+    // file URL, not a MSE blob.
+    if (native('video/mp4; codecs="avc1.42E01E"')) caps.push('mp4')
+    if (native('video/webm; codecs="vp9"')) caps.push('webm')
+    if (native('video/x-matroska; codecs="avc1.42E01E"')) caps.push('mkv')
     return caps.join(',')
   } catch {
     return ''
