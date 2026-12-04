@@ -279,10 +279,13 @@ func (s *Server) embyStream(w http.ResponseWriter, r *http.Request, u *models.Us
 	s.handleStream(w, r)
 }
 func (s *Server) embySubtitle(w http.ResponseWriter, r *http.Request, u *models.User) {
-	if !strings.HasSuffix(r.PathValue("format"), ".vtt") {
-		fail(w, 400, "Only WebVTT subtitles are supported")
-		return
-	}
+	// The trailing {format} is the extension the client wants the track back in
+	// ("Stream.vtt", "Stream.srt") and newer clients put the stream's own codec
+	// there unchanged ("…/Stream.webvtt"). Every track this server publishes is
+	// delivered as WebVTT, so that extension is not a reason to refuse the
+	// request: a suffix check here answered 400 for every subtitle a newer
+	// client asked for by codec, before the track was ever looked up — which is
+	// the "Only WebVTT subtitles are supported" failure seen on playback.
 	f, err := s.embyFile(embyNumber(r.PathValue("id")), r.PathValue("source"))
 	if err != nil {
 		fail(w, 404, "Media source not found")
@@ -298,12 +301,12 @@ func (s *Server) embySubtitle(w http.ResponseWriter, r *http.Request, u *models.
 		fail(w, 500, "Cannot load subtitles")
 		return
 	}
+	if s.Engine == nil {
+		fail(w, 503, "Playback engine unavailable")
+		return
+	}
 	for _, sub := range subs {
 		if sub.Convertible && embySubtitleIndex(sub) == index {
-			if s.Engine == nil {
-				fail(w, 503, "Playback engine unavailable")
-				return
-			}
 			r.SetPathValue("id", embyID(f.ID))
 			r.SetPathValue("sub", embyID(sub.ID)+".vtt")
 			s.handleSubtitle(w, r)
