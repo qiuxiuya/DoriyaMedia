@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,20 +15,39 @@ import (
 // apiKeyRe masks credentials that stdlib errors embed via the request URL.
 var apiKeyRe = regexp.MustCompile(`(api_key=)[^&"'\s]+`)
 
+// searchTestCap is a safety ceiling on a live search, not a target: the settings
+// page shows every hit the engine returns, and this only stops a pathological
+// query from walking a provider's pagination forever.
+const searchTestCap = 100
+
+// TestHit is one search result shown under a connection test: enough to label
+// the row and link straight to the title on the provider's site.
+type TestHit struct {
+	ID     int    `json:"id"`
+	Title  string `json:"title"`
+	Year   int    `json:"year,omitempty"`
+	Kind   string `json:"kind,omitempty"` // "" | "movie" | "tv"
+	URL    string `json:"url"`
+	Poster string `json:"poster,omitempty"`
+}
+
 // TestTMDBResult is the outcome of a live TMDB connectivity check.
 type TestTMDBResult struct {
-	OK        bool   `json:"ok"`
-	Message   string `json:"message"`
-	Proxy     string `json:"proxy,omitempty"`
-	ViaProxy  bool   `json:"via_proxy"`
-	LatencyMS int64  `json:"latency_ms"`
-	Results   int    `json:"results"`
+	OK        bool      `json:"ok"`
+	Message   string    `json:"message"`
+	Proxy     string    `json:"proxy,omitempty"`
+	ViaProxy  bool      `json:"via_proxy"`
+	LatencyMS int64     `json:"latency_ms"`
+	Results   int       `json:"results"`
+	Hits      []TestHit `json:"hits,omitempty"`
 }
 
 // TestTMDB runs one real TMDB search with the given settings, so the settings
 // page can tell "key wrong" apart from "network/proxy not working".
 // apiBase/imgBase/apiKey may be empty → the saved config values are used.
-func TestTMDB(ctx context.Context, saved config.TMDB, apiKey, apiBase, imgBase, proxyAddr string, useProxy bool) TestTMDBResult {
+// keyword defaults to a well-known title when empty. kind selects the endpoint:
+// "" / "multi" (movies + shows), "movie" only films, "tv" only series.
+func TestTMDB(ctx context.Context, saved config.TMDB, apiKey, apiBase, imgBase, keyword, kind, proxyAddr string, useProxy bool) TestTMDBResult {
 	res := TestTMDBResult{}
 
 	apiKey = strings.TrimSpace(apiKey)
@@ -54,6 +74,16 @@ func TestTMDB(ctx context.Context, saved config.TMDB, apiKey, apiBase, imgBase, 
 		return res
 	}
 
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		keyword = "Inception"
+	}
+	switch kind {
+	case "movie", "tv":
+	default:
+		kind = "multi"
+	}
+
 	// fail fast with a clear message when the local proxy isn't even up
 	if err := CheckProxyReachable(proxyAddr, 4*time.Second); err != nil {
 		res.Message = err.Error()
@@ -71,7 +101,7 @@ func TestTMDB(ctx context.Context, saved config.TMDB, apiKey, apiBase, imgBase, 
 
 	t := NewTMDBClient(apiKey, saved.Language, apiBase, imgBase, client)
 	start := time.Now()
-	items, err := t.SearchMovie(ctx, "test", 0)
+	items, err := t.Search(ctx, keyword, kind, searchTestCap)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		res.Message = "请求失败: " + kindNetError(err)
@@ -79,23 +109,54 @@ func TestTMDB(ctx context.Context, saved config.TMDB, apiKey, apiBase, imgBase, 
 	}
 	res.OK = true
 	res.Results = len(items)
+	for _, it := range items {
+		title := it.Title
+		year := yearFromDate(it.ReleaseDate)
+		k := it.MediaType
+		if k == "tv" || (k == "" && it.Title == "" && it.Name != "") {
+			title = it.Name
+			year = yearFromDate(it.FirstAirDate)
+			k = "tv"
+		}
+		if strings.TrimSpace(title) == "" {
+			title = it.OriginalTitle
+		}
+		if strings.TrimSpace(title) == "" {
+			title = fmt.Sprintf("条目 #%d", it.ID)
+		}
+		url := fmt.Sprintf("https://www.themoviedb.org/movie/%d", it.ID)
+		if k == "tv" {
+			url = fmt.Sprintf("https://www.themoviedb.org/tv/%d", it.ID)
+		}
+		res.Hits = append(res.Hits, TestHit{
+			ID:     it.ID,
+			Title:  title,
+			Year:   year,
+			Kind:   k,
+			URL:    url,
+			Poster: t.ImageURL(it.PosterPath, "w92"),
+		})
+	}
 	where := "直连"
 	if res.ViaProxy {
 		where = "经代理 " + proxyAddr
 	}
-	res.Message = fmt.Sprintf("连接成功(%s,耗时 %dms,返回 %d 条结果)", where, res.LatencyMS, len(items))
+	res.Message = fmt.Sprintf("连接成功(%s,耗时 %dms,搜索「%s」返回 %d 条)", where, res.LatencyMS, keyword, len(items))
+	if len(items) == 0 {
+		res.Message += " — 接口通了但没结果,换个关键词试试"
+	}
 	return res
 }
 
 // TestBGMResult is the outcome of a live Bangumi connectivity check.
 type TestBGMResult struct {
-	OK        bool     `json:"ok"`
-	Message   string   `json:"message"`
-	Proxy     string   `json:"proxy,omitempty"`
-	ViaProxy  bool     `json:"via_proxy"`
-	LatencyMS int64    `json:"latency_ms"`
-	Results   int      `json:"results"`
-	Hits      []string `json:"hits,omitempty"`
+	OK        bool      `json:"ok"`
+	Message   string    `json:"message"`
+	Proxy     string    `json:"proxy,omitempty"`
+	ViaProxy  bool      `json:"via_proxy"`
+	LatencyMS int64     `json:"latency_ms"`
+	Results   int       `json:"results"`
+	Hits      []TestHit `json:"hits,omitempty"`
 }
 
 // TestBGM runs one real Bangumi search so the settings page can tell a broken
@@ -144,7 +205,7 @@ func TestBGM(ctx context.Context, saved config.BGMTV, token, apiBase, keyword, p
 
 	b := NewBangumiClient(token, apiBase, client)
 	start := time.Now()
-	subs, err := b.Search(ctx, keyword, BgmTypeAnime)
+	subs, err := b.SearchN(ctx, keyword, BgmTypeAnime, searchTestCap)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		res.Message = "请求失败: " + kindBGMBError(err)
@@ -153,14 +214,17 @@ func TestBGM(ctx context.Context, saved config.BGMTV, token, apiBase, keyword, p
 	res.OK = true
 	res.Results = len(subs)
 	for _, s := range subs {
-		if len(res.Hits) >= 5 {
-			break
+		title := preferCN(s.NameCN, s.Name)
+		if strings.TrimSpace(title) == "" {
+			title = fmt.Sprintf("条目 #%d", s.ID)
 		}
-		label := preferCN(s.NameCN, s.Name)
-		if s.Year > 0 {
-			label = fmt.Sprintf("%s (%d)", label, s.Year)
-		}
-		res.Hits = append(res.Hits, label)
+		res.Hits = append(res.Hits, TestHit{
+			ID:     s.ID,
+			Title:  title,
+			Year:   s.Year,
+			URL:    fmt.Sprintf("https://bgm.tv/subject/%d", s.ID),
+			Poster: BgmImageProxyURL(s.PosterURL, "m"),
+		})
 	}
 	where := "直连"
 	if res.ViaProxy {
@@ -177,6 +241,16 @@ func TestBGM(ctx context.Context, saved config.BGMTV, token, apiBase, keyword, p
 		res.Message += " — 接口通了但没结果,换个关键词试试"
 	}
 	return res
+}
+
+// yearFromDate pulls the 4-digit year out of an ISO date ("2024-05-01").
+func yearFromDate(d string) int {
+	if len(d) >= 4 {
+		if n, err := strconv.Atoi(d[:4]); err == nil {
+			return n
+		}
+	}
+	return 0
 }
 
 // kindBGMBError adds Bangumi-specific hints (its API rejects requests without a
