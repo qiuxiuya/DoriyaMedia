@@ -190,6 +190,12 @@ func (c *BangumiClient) doOnce(ctx context.Context, method, u string, body []byt
 // Search finds subjects of one type. v0 search is tried first, then the legacy
 // search endpoint (which still returns usable results when v0 is blocked).
 func (c *BangumiClient) Search(ctx context.Context, keyword string, typ int) ([]BgmSubject, error) {
+	return c.SearchN(ctx, keyword, typ, 10)
+}
+
+// SearchN is Search with an explicit result cap. The settings page's live search
+// uses it to page through up to 50 hits, so the cap has to reach the engine.
+func (c *BangumiClient) SearchN(ctx context.Context, keyword string, typ, limit int) ([]BgmSubject, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return nil, fmt.Errorf("bgm: 关键词为空")
@@ -197,24 +203,19 @@ func (c *BangumiClient) Search(ctx context.Context, keyword string, typ int) ([]
 	if typ == 0 {
 		typ = BgmTypeAnime
 	}
-	body, _ := json.Marshal(map[string]any{
-		"keyword": keyword,
-		"filter":  map[string]any{"type": []int{typ}},
-	})
-	var v0 struct {
-		Data  []bgmSubject `json:"data"`
-		Total int          `json:"total"`
+	if limit <= 0 {
+		limit = 10
 	}
-	err := c.do(ctx, "POST", c.APIBase+"/v0/search/subjects?limit=10", body, &v0)
-	if err == nil && len(v0.Data) > 0 {
-		return convertSubjects(v0.Data), nil
+	v0, verr := c.searchV0(ctx, keyword, typ, limit)
+	if len(v0) > 0 {
+		return v0, nil
 	}
-	legacy, lerr := c.searchLegacy(ctx, keyword, typ)
+	legacy, lerr := c.searchLegacy(ctx, keyword, typ, limit)
 	if lerr == nil && len(legacy) > 0 {
 		return legacy, nil
 	}
-	if err != nil {
-		return nil, err
+	if verr != nil {
+		return nil, verr
 	}
 	// v0 answered successfully (possibly with no hits). A failing legacy
 	// fallback is not the answer to this search: the engine did answer, it just
@@ -223,9 +224,46 @@ func (c *BangumiClient) Search(ctx context.Context, keyword string, typ int) ([]
 	return nil, nil
 }
 
-func (c *BangumiClient) searchLegacy(ctx context.Context, keyword string, typ int) ([]BgmSubject, error) {
-	u := fmt.Sprintf("%s/search/subject/%s?type=%d&responseGroup=large&max_results=10",
-		c.APIBase, url.PathEscape(keyword), typ)
+// searchV0 pages the v0 search endpoint — its per-call limit maxes out at 25 —
+// until it has `limit` subjects or the engine runs dry.
+func (c *BangumiClient) searchV0(ctx context.Context, keyword string, typ, limit int) ([]BgmSubject, error) {
+	const pageSize = 25
+	var all []bgmSubject
+	for offset := 0; len(all) < limit; {
+		n := limit - len(all)
+		if n > pageSize {
+			n = pageSize
+		}
+		body, _ := json.Marshal(map[string]any{
+			"keyword": keyword,
+			"filter":  map[string]any{"type": []int{typ}},
+		})
+		var res struct {
+			Data  []bgmSubject `json:"data"`
+			Total int          `json:"total"`
+		}
+		u := fmt.Sprintf("%s/v0/search/subjects?limit=%d&offset=%d", c.APIBase, n, offset)
+		if err := c.do(ctx, "POST", u, body, &res); err != nil {
+			return convertSubjects(all), err
+		}
+		if len(res.Data) == 0 {
+			break
+		}
+		all = append(all, res.Data...)
+		offset += len(res.Data)
+		if len(res.Data) < n || offset > 1000 {
+			break
+		}
+	}
+	return convertSubjects(all), nil
+}
+
+func (c *BangumiClient) searchLegacy(ctx context.Context, keyword string, typ, limit int) ([]BgmSubject, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	u := fmt.Sprintf("%s/search/subject/%s?type=%d&responseGroup=large&max_results=%d",
+		c.APIBase, url.PathEscape(keyword), typ, limit)
 	var res struct {
 		Results int          `json:"results"`
 		List    []bgmSubject `json:"list"`

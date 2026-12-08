@@ -20,6 +20,8 @@ func (s *Server) handleMetadataTest(w http.ResponseWriter, r *http.Request, user
 		Proxy    string `json:"proxy"`
 		Token    string `json:"token"`
 		Keyword  string `json:"keyword"`
+		// Kind is TMDB-only: "" / "multi" (电影+剧集), "movie", "tv".
+		Kind string `json:"kind"`
 	}
 	if err := readBody(r, &req); err != nil {
 		fail(w, 400, err.Error())
@@ -40,6 +42,6 @@ func (s *Server) handleMetadataTest(w http.ResponseWriter, r *http.Request, user
 		useProxy = *req.UseProxy
 	}
 	res := metadata.TestTMDB(r.Context(), s.Cfg.TMDB,
-		req.APIKey, req.APIBase, req.ImgBase, req.Proxy, useProxy)
+		req.APIKey, req.APIBase, req.ImgBase, req.Keyword, req.Kind, req.Proxy, useProxy)
 	writeJSON(w, 200, res)
 }

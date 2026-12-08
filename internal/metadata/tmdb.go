@@ -239,6 +239,7 @@ func (t *TMDBClient) getFrom(ctx context.Context, base, path string, params map[
 
 type TMDBSearchItem struct {
 	ID            int     `json:"id"`
+	MediaType     string  `json:"media_type"` // set by /search/multi: movie | tv | person
 	Title         string  `json:"title"`
 	Name          string  `json:"name"`
 	OriginalTitle string  `json:"original_title"`
@@ -253,6 +254,85 @@ type TMDBSearchItem struct {
 
 type TMDBSearchResp struct {
 	Results []TMDBSearchItem `json:"results"`
+}
+
+type tmdbSearchPage struct {
+	Page         int              `json:"page"`
+	TotalPages   int              `json:"total_pages"`
+	TotalResults int              `json:"total_results"`
+	Results      []TMDBSearchItem `json:"results"`
+}
+
+// Search finds titles for a free-text keyword. kind selects the endpoint:
+// "" / "multi" hits movies and shows, "movie" only films, "tv" only series.
+// TMDB paginates its search at 20 per page, so this walks the whole result set
+// (with `max` as a safety ceiling) — the settings page wants every hit, not just
+// the first page.
+func (t *TMDBClient) Search(ctx context.Context, query, kind string, max int) ([]TMDBSearchItem, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("tmdb: 关键词为空")
+	}
+	if max <= 0 {
+		max = 200
+	}
+	path := "/search/multi"
+	switch kind {
+	case "movie":
+		path = "/search/movie"
+	case "tv":
+		path = "/search/tv"
+	}
+	multi := path == "/search/multi"
+	out := make([]TMDBSearchItem, 0, 20)
+	for page := 1; len(out) < max; page++ {
+		params := map[string]string{
+			"query":         query,
+			"include_adult": "false",
+			"page":          strconv.Itoa(page),
+		}
+		var r tmdbSearchPage
+		if err := t.get(ctx, path, params, &r); err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		if len(r.Results) == 0 {
+			break
+		}
+		for _, it := range r.Results {
+			// /search/multi mixes in persons, which have no library meaning.
+			if multi && it.MediaType != "movie" && it.MediaType != "tv" {
+				continue
+			}
+			if !multi && it.MediaType == "" {
+				it.MediaType = kind // the typed endpoints omit media_type
+			}
+			out = append(out, it)
+			if len(out) >= max {
+				break
+			}
+		}
+		if r.TotalPages > 0 && page >= r.TotalPages {
+			break
+		}
+	}
+	return out, nil
+}
+
+// ImageURL builds a full TMDB image URL from a raw path (e.g. "/abc.jpg") and a
+// size (w92/w500/original). Returns "" when there is no path to build.
+func (t *TMDBClient) ImageURL(path, size string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	base, _ := t.imgBases()
+	if strings.TrimSpace(base) == "" {
+		return ""
+	}
+	return strings.TrimRight(base, "/") + "/" + size + "/" + strings.TrimPrefix(path, "/")
 }
 
 func (t *TMDBClient) SearchMovie(ctx context.Context, query string, year int) ([]TMDBSearchItem, error) {

@@ -570,9 +570,65 @@ async function testSource() {
 const tmdbTesting = ref(false)
 const tmdbTest = ref(null)
 
+// Bangumi / TMDB 连通性测试 —— 以「搜索」的形式做,而不是默默打一次请求:
+// 左边关键词、右边按钮,搜出来先只露第一条并挂上官网链接,想看得更多再展开。
+// 搜索到多少就显示多少,不做固定条数限制;分页只是把已取回的列表切开显示。
+const bgmTesting = ref(false)
+const bgmTest = ref(null)
+const bgmKeyword = ref('')
+const bgmExpanded = ref(false)
+const bgmPage = ref(1)
+const bgmPageSize = ref(5)
+const bgmPageOptions = [5, 10, 25, 50]
+
+async function testBGM() {
+  const keyword = bgmKeyword.value.trim()
+  if (!keyword) { toast.err('请先输入要搜索的关键词'); return }
+  bgmTesting.value = true
+  bgmTest.value = null
+  bgmExpanded.value = false
+  bgmPage.value = 1
+  try {
+    bgmTest.value = await api.post('/api/metadata/test', {
+      provider: 'bgm',
+      token: cfg.value.bgm.token,
+      api_base: cfg.value.bgm.api_base,
+      use_proxy: !!cfg.value.bgm.use_proxy,
+      proxy: cfg.value.bgm.proxy,
+      keyword,
+    })
+  } catch (e) {
+    bgmTest.value = { ok: false, message: e.message }
+  } finally {
+    bgmTesting.value = false
+  }
+}
+
+const bgmHits = computed(() => (bgmTest.value && bgmTest.value.hits) || [])
+const bgmTotalPages = computed(() => Math.max(1, Math.ceil(bgmHits.value.length / bgmPageSize.value)))
+const bgmPagedHits = computed(() => {
+  const start = (bgmPage.value - 1) * bgmPageSize.value
+  return bgmHits.value.slice(start, start + bgmPageSize.value)
+})
+// 换每页条数时回到第一页,免得停留在已经不存在的页码上。
+watch(bgmPageSize, () => { bgmPage.value = 1 })
+
+// TMDB 同样的搜索式连通性测试。
+const tmdbExpanded = ref(false)
+const tmdbPage = ref(1)
+const tmdbPageSize = ref(5)
+const tmdbPageOptions = [5, 10, 25, 50]
+const tmdbKeyword = ref('')
+// 搜索类型:multi = 电影+剧集, movie = 只要电影, tv = 只要剧集。
+const tmdbKind = ref('multi')
+
 async function testTMDB() {
+  const keyword = tmdbKeyword.value.trim()
+  if (!keyword) { toast.err('请先输入要搜索的关键词'); return }
   tmdbTesting.value = true
   tmdbTest.value = null
+  tmdbExpanded.value = false
+  tmdbPage.value = 1
   try {
     tmdbTest.value = await api.post('/api/metadata/test', {
       api_key: cfg.value.tmdb.api_key,
@@ -580,6 +636,8 @@ async function testTMDB() {
       img_base: cfg.value.tmdb.img_base,
       use_proxy: !!cfg.value.tmdb.use_proxy,
       proxy: cfg.value.tmdb.proxy,
+      keyword,
+      kind: tmdbKind.value,
     })
   } catch (e) {
     tmdbTest.value = { ok: false, message: e.message }
@@ -588,27 +646,39 @@ async function testTMDB() {
   }
 }
 
-// Bangumi 连通性测试
-const bgmTesting = ref(false)
-const bgmTest = ref(null)
-const bgmKeyword = ref('孤独摇滚')
+const tmdbHits = computed(() => (tmdbTest.value && tmdbTest.value.hits) || [])
+const tmdbTotalPages = computed(() => Math.max(1, Math.ceil(tmdbHits.value.length / tmdbPageSize.value)))
+const tmdbPagedHits = computed(() => {
+  const start = (tmdbPage.value - 1) * tmdbPageSize.value
+  return tmdbHits.value.slice(start, start + tmdbPageSize.value)
+})
+watch(tmdbPageSize, () => { tmdbPage.value = 1 })
 
-async function testBGM() {
-  bgmTesting.value = true
-  bgmTest.value = null
+// 复制「名字 (年份)」——填入媒体库文件名/刮削搜索时最常用。提示哪一条刚复制过。
+const copiedKey = ref('')
+let copiedTimer = null
+async function copyHit(hit) {
+  const text = hit.year ? `${hit.title} (${hit.year})` : hit.title
   try {
-    bgmTest.value = await api.post('/api/metadata/test', {
-      provider: 'bgm',
-      token: cfg.value.bgm.token,
-      api_base: cfg.value.bgm.api_base,
-      use_proxy: !!cfg.value.bgm.use_proxy,
-      proxy: cfg.value.bgm.proxy,
-      keyword: bgmKeyword.value,
-    })
-  } catch (e) {
-    bgmTest.value = { ok: false, message: e.message }
-  } finally {
-    bgmTesting.value = false
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      // http 环境下 clipboard API 不可用,退回一个隐藏 textarea。
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    copiedKey.value = `${hit.kind}:${hit.id}`
+    toast.ok('已复制:' + text)
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copiedKey.value = '' }, 1500)
+  } catch {
+    toast.err('复制失败,浏览器拒绝了剪贴板访问')
   }
 }
 
@@ -1557,14 +1627,94 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                 </label>
                 <input v-model="cfg.tmdb.proxy" placeholder="socks5://127.0.0.1:7890" :disabled="!cfg.tmdb.use_proxy" />
                 <span class="hint">支持 socks5:// 与 http://,海报下载也走这个代理。</span>
-                <div class="test-line">
+                <div class="bgm-search">
+                  <select v-model="tmdbKind" class="input bgm-search-kind">
+                    <option value="multi">全部</option>
+                    <option value="movie">电影</option>
+                    <option value="tv">剧集</option>
+                  </select>
+                  <input
+                    v-model="tmdbKeyword"
+                    class="input bgm-search-input"
+                    placeholder="输入关键词"
+                    @keyup.enter="testTMDB"
+                  />
                   <button class="btn" :disabled="tmdbTesting" @click="testTMDB">
-                    <AppIcon name="wifi" :size="15" /> {{ tmdbTesting ? '测试中…' : '测试连接' }}
+                    <AppIcon name="search" :size="15" /> {{ tmdbTesting ? '搜索中…' : '搜索' }}
                   </button>
-                  <span v-if="tmdbTest" class="tiny" :class="tmdbTest.ok ? 'ok-text' : 'err-text'">
-                    <AppIcon :name="tmdbTest.ok ? 'check' : 'alert'" :size="13" /> {{ tmdbTest.message }}
-                  </span>
                 </div>
+
+                <Transition name="fade">
+                  <div v-if="tmdbTest" class="bgm-result">
+                    <div class="tiny" :class="tmdbTest.ok ? 'ok-text' : 'err-text'">
+                      <AppIcon :name="tmdbTest.ok ? 'check' : 'alert'" :size="13" /> {{ tmdbTest.message }}
+                    </div>
+
+                    <div v-if="tmdbTest.ok && tmdbHits.length" class="bgm-hit-list">
+                      <!-- 收起时只露第一条;展开后按页显示全部命中。 -->
+                      <div
+                        v-for="hit in (tmdbExpanded ? tmdbPagedHits : tmdbHits.slice(0, 1))"
+                        :key="hit.kind + hit.id"
+                        class="bgm-hit"
+                      >
+                        <img v-if="hit.poster" class="bgm-hit-poster" :src="hit.poster" alt="" loading="lazy" />
+                        <span v-else class="bgm-hit-poster placeholder"><AppIcon name="film" :size="16" /></span>
+                        <a
+                          class="bgm-hit-link"
+                          :href="hit.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          :title="'在 TMDB 打开:' + hit.title"
+                        >
+                          <span class="bgm-hit-title">
+                            <span v-if="hit.kind" class="bgm-hit-kind">{{ hit.kind === 'tv' ? '剧集' : '电影' }}</span>
+                            {{ hit.title }}<template v-if="hit.year"> ({{ hit.year }})</template>
+                          </span>
+                        </a>
+                        <button
+                          class="bgm-hit-copy"
+                          :class="{ done: copiedKey === `${hit.kind}:${hit.id}` }"
+                          type="button"
+                          title="复制「名字 (年份)」"
+                          @click="copyHit(hit)"
+                        >
+                          <AppIcon :name="copiedKey === `${hit.kind}:${hit.id}` ? 'check' : 'copy'" :size="12" />
+                        </button>
+                        <a
+                          class="bgm-hit-open"
+                          :href="hit.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="在 TMDB 打开"
+                        >
+                          <AppIcon name="external" :size="13" />
+                        </a>
+                      </div>
+                    </div>
+
+                    <button
+                      v-if="tmdbTest.ok && tmdbHits.length > 1"
+                      class="btn sm bgm-expand"
+                      @click="tmdbExpanded = !tmdbExpanded"
+                    >
+                      <AppIcon :name="tmdbExpanded ? 'chevronUp' : 'chevronDown'" :size="13" />
+                      {{ tmdbExpanded ? '收起' : `点击展开(共 ${tmdbHits.length} 条)` }}
+                    </button>
+
+                    <div v-if="tmdbExpanded && tmdbHits.length > tmdbPageSize" class="bgm-pager">
+                      <button class="btn sm" :disabled="tmdbPage <= 1" @click="tmdbPage--">
+                        <AppIcon name="chevronLeft" :size="13" /> 上一页
+                      </button>
+                      <span class="tiny">第 {{ tmdbPage }} / {{ tmdbTotalPages }} 页</span>
+                      <button class="btn sm" :disabled="tmdbPage >= tmdbTotalPages" @click="tmdbPage++">
+                        下一页 <AppIcon name="chevronRight" :size="13" />
+                      </button>
+                      <select v-model.number="tmdbPageSize" class="input bgm-page-size">
+                        <option v-for="n in tmdbPageOptions" :key="n" :value="n">每页 {{ n }} 条</option>
+                      </select>
+                    </div>
+                  </div>
+                </Transition>
               </div>
             </div>
           </div>
@@ -1588,16 +1738,82 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                   走本地代理访问 Bangumi(建议开启)
                 </label>
                 <input v-model="cfg.bgm.proxy" placeholder="socks5://127.0.0.1:7890" :disabled="!cfg.bgm.use_proxy" />
-                <div class="test-line">
+                <div class="bgm-search">
+                  <input
+                    v-model="bgmKeyword"
+                    class="input bgm-search-input"
+                    placeholder="输入关键词"
+                    @keyup.enter="testBGM"
+                  />
                   <button class="btn" :disabled="bgmTesting" @click="testBGM">
-                    <AppIcon name="wifi" :size="15" /> {{ bgmTesting ? '测试中…' : '测试连接' }}
+                    <AppIcon name="search" :size="15" /> {{ bgmTesting ? '搜索中…' : '搜索' }}
                   </button>
-                  <input v-model="bgmKeyword" class="input inline-input" placeholder="测试关键词,如:孤独摇滚" />
-                  <span v-if="bgmTest" class="tiny" :class="bgmTest.ok ? 'ok-text' : 'err-text'">
-                    <AppIcon :name="bgmTest.ok ? 'check' : 'alert'" :size="13" /> {{ bgmTest.message }}
-                  </span>
                 </div>
-                <span v-if="bgmTest && bgmTest.hits && bgmTest.hits.length" class="hint">搜到:{{ bgmTest.hits.join(' / ') }}</span>
+
+                <Transition name="fade">
+                  <div v-if="bgmTest" class="bgm-result">
+                    <div class="tiny" :class="bgmTest.ok ? 'ok-text' : 'err-text'">
+                      <AppIcon :name="bgmTest.ok ? 'check' : 'alert'" :size="13" /> {{ bgmTest.message }}
+                    </div>
+
+                    <div v-if="bgmTest.ok && bgmHits.length" class="bgm-hit-list">
+                      <!-- 收起时只露第一条;展开后按页显示全部命中。 -->
+                      <div v-for="hit in (bgmExpanded ? bgmPagedHits : bgmHits.slice(0, 1))" :key="hit.id" class="bgm-hit">
+                        <img v-if="hit.poster" class="bgm-hit-poster" :src="hit.poster" alt="" loading="lazy" />
+                        <span v-else class="bgm-hit-poster placeholder"><AppIcon name="film" :size="16" /></span>
+                        <a
+                          class="bgm-hit-link"
+                          :href="hit.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          :title="'在 bgm.tv 打开:' + hit.title"
+                        >
+                          <span class="bgm-hit-title">{{ hit.title }}<template v-if="hit.year"> ({{ hit.year }})</template></span>
+                        </a>
+                        <button
+                          class="bgm-hit-copy"
+                          :class="{ done: copiedKey === `:${hit.id}` }"
+                          type="button"
+                          title="复制「名字 (年份)」"
+                          @click="copyHit(hit)"
+                        >
+                          <AppIcon :name="copiedKey === `:${hit.id}` ? 'check' : 'copy'" :size="12" />
+                        </button>
+                        <a
+                          class="bgm-hit-open"
+                          :href="hit.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="在 bgm.tv 打开"
+                        >
+                          <AppIcon name="external" :size="13" />
+                        </a>
+                      </div>
+                    </div>
+
+                    <button
+                      v-if="bgmTest.ok && bgmHits.length > 1"
+                      class="btn sm bgm-expand"
+                      @click="bgmExpanded = !bgmExpanded"
+                    >
+                      <AppIcon :name="bgmExpanded ? 'chevronUp' : 'chevronDown'" :size="13" />
+                      {{ bgmExpanded ? '收起' : `点击展开(共 ${bgmHits.length} 条)` }}
+                    </button>
+
+                    <div v-if="bgmExpanded && bgmHits.length > bgmPageSize" class="bgm-pager">
+                      <button class="btn sm" :disabled="bgmPage <= 1" @click="bgmPage--">
+                        <AppIcon name="chevronLeft" :size="13" /> 上一页
+                      </button>
+                      <span class="tiny">第 {{ bgmPage }} / {{ bgmTotalPages }} 页</span>
+                      <button class="btn sm" :disabled="bgmPage >= bgmTotalPages" @click="bgmPage++">
+                        下一页 <AppIcon name="chevronRight" :size="13" />
+                      </button>
+                      <select v-model.number="bgmPageSize" class="input bgm-page-size">
+                        <option v-for="n in bgmPageOptions" :key="n" :value="n">每页 {{ n }} 条</option>
+                      </select>
+                    </div>
+                  </div>
+                </Transition>
               </div>
             </div>
           </div>
@@ -2417,9 +2633,56 @@ a.audit-show:hover { color: var(--brand); }
 
 .type-picker { display: flex; gap: 8px; flex-wrap: wrap; }
 .test-line { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.inline-input { max-width: 220px; min-height: 36px; height: 36px; }
 .ok-text { display: inline-flex; align-items: center; gap: 6px; color: #86efac; }
 .err-text { display: inline-flex; align-items: center; gap: 6px; color: #ffb3b3; }
+
+/* Bangumi 搜索:左输入右按钮;结果先露一条,展开后分页。 */
+.bgm-search { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.bgm-search-input { flex: 1 1 260px; max-width: 420px; min-height: 40px; }
+.bgm-result { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.bgm-hit-list { display: flex; flex-direction: column; gap: 6px; }
+/* 一行:海报 + 标题链接 + 紧贴标题的小复制按钮 + 最右的外链图标 */
+.bgm-hit {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; border-radius: var(--r-m);
+  border: 1px solid var(--line-1); background: var(--bg-2);
+  transition: border-color .15s, background .15s;
+}
+.bgm-hit:hover { border-color: var(--brand); background: var(--bg-3); }
+.bgm-hit-poster { width: 30px; height: 42px; flex: none; border-radius: 4px; object-fit: cover; background: var(--bg-3); }
+.bgm-hit-poster.placeholder { display: grid; place-items: center; color: var(--text-4); }
+/* 标题链接:可收缩,长了省略号(复制按钮就贴在它右边) */
+.bgm-hit-link {
+  min-width: 0; max-width: 100%; overflow: hidden;
+  color: var(--text-1); text-decoration: none;
+}
+.bgm-hit-link:hover .bgm-hit-title { color: var(--brand); }
+.bgm-hit-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bgm-hit-kind {
+  display: inline-block; margin-right: 6px; padding: 1px 6px;
+  border-radius: var(--r-pill); border: 1px solid var(--line-1);
+  background: var(--bg-3); font-size: var(--fs-11); color: var(--text-3);
+}
+/* 紧贴标题的小复制符号:平时很淡,悬停/复制成功时高亮 */
+.bgm-hit-copy {
+  flex: none; display: grid; place-items: center;
+  width: 22px; height: 22px; padding: 0;
+  border: none; border-radius: 6px; background: transparent;
+  color: var(--text-4); opacity: .55; cursor: pointer;
+  transition: color .15s, background .15s, opacity .15s;
+}
+.bgm-hit:hover .bgm-hit-copy { opacity: 1; }
+.bgm-hit-copy:hover { color: var(--text-1); background: var(--bg-3); }
+.bgm-hit-copy.done { color: var(--ok); opacity: 1; }
+.bgm-hit-open { flex: none; margin-left: auto; padding: 4px; color: var(--text-4); display: grid; place-items: center; }
+.bgm-hit:hover .bgm-hit-open { color: var(--brand); }
+.bgm-expand { align-self: flex-start; }
+.bgm-pager { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* select 不能同时给固定 height 和 .input 的上下 padding,否则文字会被裁掉下半截:
+   这里只约束宽度/最小高度,高度交给内容撑开。 */
+.bgm-page-size { width: auto; min-width: 124px; min-height: 36px; padding: 6px 34px 6px 12px; font-size: var(--fs-13); }
+/* 类型下拉:窄一点,别把搜索框挤没了 */
+.bgm-search-kind { flex: none; width: auto; min-width: 86px; min-height: 40px; padding: 8px 34px 8px 12px; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--sp-3); }
 .tile {
