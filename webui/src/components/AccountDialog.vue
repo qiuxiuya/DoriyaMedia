@@ -33,6 +33,11 @@ let bgmLoadSeq = 0
 
 const emailPending = computed(() => !!me.value?.email && !me.value?.email_verified)
 const bgmLastSync = computed(() => bgm.value?.last_sync_at ? `上次同步 ${fmtRelative(bgm.value.last_sync_at)}` : '尚未同步')
+const bgmAvatarSrc = computed(() => {
+  const raw = bgm.value?.avatar_url || ''
+  if (!raw) return ''
+  return raw.startsWith('/') ? raw : `/api/bangumi/cover?url=${encodeURIComponent(raw)}`
+})
 
 function close() { emit('update:open', false) }
 
@@ -337,8 +342,8 @@ function signOut() {
             <div class="bgm-account">
               <span class="bgm-avatar">
                 <img
-                  v-if="bgm.avatar_url"
-                  :src="bgm.avatar_url"
+                  v-if="bgmAvatarSrc"
+                  :src="bgmAvatarSrc"
                   :alt="bgm.nickname || bgm.username"
                   referrerpolicy="no-referrer"
                 />

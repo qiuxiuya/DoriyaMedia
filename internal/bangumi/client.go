@@ -97,15 +97,20 @@ type SubjectTag struct {
 }
 
 func NewClient(token, apiBase string, client *http.Client) *Client {
-	if strings.TrimSpace(apiBase) == "" {
+	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if apiBase == "" {
 		apiBase = "https://api.bgm.tv"
+	}
+	// 只填域名时补上 https；官方 API 与图片都走 https。
+	if !strings.Contains(apiBase, "://") {
+		apiBase = "https://" + apiBase
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Client{
 		Token:   strings.TrimSpace(token),
-		APIBase: strings.TrimRight(strings.TrimSpace(apiBase), "/"),
+		APIBase: apiBase,
 		HTTP:    client,
 	}
 }

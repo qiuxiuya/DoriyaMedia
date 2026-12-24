@@ -2302,6 +2302,15 @@ func (s *Store) BangumiAccountByUser(userID int64) (*models.BangumiAccount, erro
 	return a, nil
 }
 
+// UpdateBangumiTokenEnc upgrades the stored ciphertext of one credential
+// without changing its generation or connection state. The generation guard
+// makes sure a concurrent credential replacement is never overwritten.
+func (s *Store) UpdateBangumiTokenEnc(userID, generation int64, enc string) error {
+	_, err := s.DB.Exec(`UPDATE bangumi_accounts SET token_enc=? WHERE user_id=? AND generation=?`,
+		enc, userID, generation)
+	return err
+}
+
 // SaveBangumiCredential replaces the viewer's credential. Every replacement
 // increments the generation, and switching identity drops the old queue.
 func (s *Store) SaveBangumiCredential(a *models.BangumiAccount) error {

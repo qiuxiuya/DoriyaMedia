@@ -36,6 +36,12 @@ let requestSeq = 0
 const filterLabel = computed(() => filters.find((f) => f.value === activeFilter.value)?.label || '全部')
 const accountName = computed(() => account.value?.nickname || account.value?.username || 'Bangumi 用户')
 const avatarLetter = computed(() => accountName.value.slice(0, 1).toUpperCase())
+// 头像同样来自 lain.bgm.tv，走站内封面代理才能复用缓存并避开浏览器直连图片域名。
+const avatarSrc = computed(() => {
+  const raw = account.value?.avatar_url || ''
+  if (!raw) return ''
+  return raw.startsWith('/') ? raw : `/api/bangumi/cover?url=${encodeURIComponent(raw)}`
+})
 const heroCovers = computed(() => items.value.filter((it) => it.cover_url).slice(0, 7))
 const shownCount = computed(() => items.value.length)
 
@@ -113,6 +119,7 @@ onMounted(load)
           :src="cover.cover_url"
           :alt="cover.name_cn || cover.name"
           :seed="cover.name_cn || cover.name"
+          :eager="true"
           :style="{ '--i': i }"
         />
       </div>
@@ -133,8 +140,8 @@ onMounted(load)
         <div v-if="connected" class="identity">
           <span class="avatar">
             <img
-              v-if="account?.avatar_url"
-              :src="account.avatar_url"
+              v-if="avatarSrc"
+              :src="avatarSrc"
               :alt="accountName"
               referrerpolicy="no-referrer"
             />
@@ -164,6 +171,7 @@ onMounted(load)
       <div class="loading-head">
         <div class="sk line" style="width:260px;height:24px"></div>
         <div class="sk line mt-3" style="width:170px;height:11px"></div>
+        <p class="tiny mt-3">正在从 Bangumi 读取收藏，接口响应较慢时首次加载可能需要几十秒…</p>
       </div>
       <SkeletonGrid :count="14" />
     </template>

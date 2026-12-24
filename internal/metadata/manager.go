@@ -262,7 +262,7 @@ func (m *Manager) bgmHTTPClient(timeout time.Duration) *http.Client {
 
 func (m *Manager) bgm() *BangumiClient {
 	c := m.Cfg.BGM
-	return NewBangumiClient(c.Token, c.APIBase, m.bgmHTTPClient(30*time.Second))
+	return NewBangumiClient(c.Token, c.APIBase, m.bgmHTTPClient(60*time.Second))
 }
 
 // BangumiEpisodes exposes the cached subject episode list to features outside

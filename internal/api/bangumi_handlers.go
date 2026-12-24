@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -104,8 +105,12 @@ func (s *Server) handleBangumiCollections(w http.ResponseWriter, r *http.Request
 			fail(w, 400, "Bangumi 收藏分页参数无效")
 			return
 		}
+		if errors.Is(err, bangumi.ErrCollectionsReconnect) {
+			fail(w, 401, "Bangumi 令牌已失效，请在账号设置中重新连接 Bangumi")
+			return
+		}
 		if errors.Is(err, bangumi.ErrCollectionsUpstream) {
-			fail(w, 502, "读取 Bangumi 收藏失败")
+			fail(w, 502, err.Error())
 			return
 		}
 		// Database or credential decryption details belong in local logs, not a
@@ -152,6 +157,7 @@ func (s *Server) handleBangumiCover(w http.ResponseWriter, r *http.Request, _ *m
 	image, err := s.BangumiSync.FetchCover(ctx, rawURL)
 	if err != nil {
 		var upstream *bangumi.CoverUpstreamError
+		var transport *bangumi.CoverTransportError
 		switch {
 		case errors.Is(err, bangumi.ErrInvalidCoverURL):
 			fail(w, 400, "封面地址无效")
@@ -161,9 +167,26 @@ func (s *Server) handleBangumiCover(w http.ResponseWriter, r *http.Request, _ *m
 			fail(w, 404, "封面不存在")
 		case errors.As(err, &upstream) && upstream.Status == http.StatusTooManyRequests:
 			fail(w, 429, "Bangumi 请求过于频繁,请稍后再试")
+		case errors.As(err, &transport):
+			log.Printf("Bangumi 封面下载失败 use_proxy=%v api=%s: %v", s.Cfg.BGM.UseProxy, s.Cfg.BGM.APIBase, transport.Err)
+			// The server may be unable to reach lain.bgm.tv while the viewer's
+			// browser can. Send the image request straight to the validated CDN
+			// URL instead of leaving every card blank.
+			if direct, ok := bangumi.DirectCoverURL(rawURL); ok {
+				w.Header().Set("Referrer-Policy", "no-referrer")
+				http.Redirect(w, r, direct, http.StatusFound)
+				return
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				fail(w, 504, "读取 Bangumi 封面超时")
+				return
+			}
+			fail(w, 502, "读取 Bangumi 封面失败")
 		case errors.Is(err, context.DeadlineExceeded):
+			log.Printf("Bangumi 封面下载超时 use_proxy=%v: %v", s.Cfg.BGM.UseProxy, err)
 			fail(w, 504, "读取 Bangumi 封面超时")
 		default:
+			log.Printf("Bangumi 封面读取失败: %v", err)
 			fail(w, 502, "读取 Bangumi 封面失败")
 		}
 		return

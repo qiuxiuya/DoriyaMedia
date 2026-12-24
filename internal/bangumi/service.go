@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,6 +23,11 @@ const (
 	jobProcessing = "processing"
 	jobDone       = "done"
 	jobFailed     = "failed"
+
+	// api.bgm.tv can take tens of seconds when reached from mainland China
+	// without a fast proxy. A short timeout made every shelf load fail instead
+	// of simply being slow, so remote reads get a generous ceiling.
+	bgmAPITimeout = 60 * time.Second
 )
 
 var errNotSyncable = errors.New("内容未匹配到 Bangumi 番剧条目")
@@ -41,6 +47,15 @@ type Service struct {
 	startOnce   sync.Once
 	stopOnce    sync.Once
 	userLocks   sync.Map // local user ID -> *sync.Mutex
+
+	coverOnce  sync.Once
+	coverCache *coverStore
+
+	tokenKeyOnce sync.Once
+	tokenKeyRaw  []byte
+
+	collMu   sync.Mutex
+	collMemo map[string]collectionsCacheEntry
 }
 
 func NewService(store *db.Store, meta *metadata.Manager, cfg *config.Config) *Service {
@@ -50,7 +65,7 @@ func NewService(store *db.Store, meta *metadata.Manager, cfg *config.Config) *Se
 		stop: make(chan struct{}),
 	}
 	s.clientFor = func(token string) *Client {
-		return NewClient(token, cfg.BGM.APIBase, bgmHTTPClient(cfg, 35*time.Second))
+		return NewClient(token, cfg.BGM.APIBase, bgmHTTPClient(cfg, bgmAPITimeout))
 	}
 	s.coverClient = func() *http.Client {
 		return bgmHTTPClient(cfg, 20*time.Second)
@@ -155,13 +170,22 @@ func (s *Service) Connect(ctx context.Context, userID int64, token string) (*mod
 	if token == "" {
 		return nil, fmt.Errorf("请填写 Bangumi 个人访问令牌")
 	}
+	// 与设置页的连通性测试一致：代理没启动时立刻给出原因，而不是让界面
+	// 在「验证中」挂满几十秒。
+	if s.Cfg != nil && s.Cfg.BGM.UseProxy {
+		if err := metadata.CheckProxyReachable(s.Cfg.BGM.Proxy, 3*time.Second); err != nil {
+			return nil, fmt.Errorf("验证 Bangumi 账户失败: %w", err)
+		}
+	}
+	// Keep a ceiling for a dead network, but not so tight that a working (if
+	// slow) Bangumi API fails verification.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	me, err := s.clientFor(token).Me(ctx)
 	if err != nil {
 		return nil, friendlyAuthError(err)
 	}
-	enc, err := encryptToken(s.Cfg.Secret, userID, token)
+	enc, err := s.encryptUserToken(userID, token)
 	if err != nil {
 		return nil, fmt.Errorf("保存令牌失败: %w", err)
 	}
@@ -193,12 +217,20 @@ func friendlyAuthError(err error) error {
 			return fmt.Errorf("Bangumi 请求过于频繁,请稍后再试")
 		}
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("验证 Bangumi 账户超时: 请检查服务器到 api.bgm.tv 的网络或 BGM 代理设置")
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return fmt.Errorf("验证 Bangumi 账户超时: 请检查服务器到 api.bgm.tv 的网络或 BGM 代理设置")
+	}
 	return fmt.Errorf("验证 Bangumi 账户失败: %w", err)
 }
 
 func (s *Service) Disconnect(userID int64) error {
 	unlock := s.lockUser(userID)
 	defer unlock()
+	s.invalidateCollections(userID)
 	return s.Store.DeleteBangumiAccount(userID)
 }
 
@@ -405,12 +437,15 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 		_ = s.Store.RequeueBangumiJobIfLeased(job.ID, job.LeaseToken, now.Add(6*time.Hour), "自动同步已关闭")
 		return true, nil
 	}
-	token, err := decryptToken(s.Cfg.Secret, a.UserID, a.TokenEnc)
+	token, legacy, err := s.decryptUserToken(a.UserID, a.TokenEnc)
 	if err != nil {
-		s.finishJob(job, err, now, true)
+		s.finishJob(job, fmt.Errorf("Bangumi 令牌无法解密,请在账号设置中重新连接 Bangumi: %w", err), now, true)
 		return true, nil
 	}
-	ctx, cancel := context.WithTimeout(parent, 40*time.Second)
+	if legacy {
+		s.migrateLegacyToken(a, token)
+	}
+	ctx, cancel := context.WithTimeout(parent, bgmAPITimeout)
 	defer cancel()
 	client := s.clientFor(token)
 	episodeNumber := job.EpisodeNumber
@@ -466,7 +501,21 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	if err := s.Store.MarkBangumiSyncSuccess(job.UserID, now); err != nil {
 		return true, err
 	}
+	s.invalidateCollections(job.UserID)
 	return true, nil
+}
+
+// migrateLegacyToken re-encrypts a token that was saved by a build deriving its
+// key from config.json's secret. The generation check in the store keeps a
+// concurrent credential replacement from being overwritten.
+func (s *Service) migrateLegacyToken(account *models.BangumiAccount, token string) {
+	enc, err := s.encryptUserToken(account.UserID, token)
+	if err != nil || enc == account.TokenEnc {
+		return
+	}
+	if err := s.Store.UpdateBangumiTokenEnc(account.UserID, account.Generation, enc); err == nil {
+		account.TokenEnc = enc
+	}
 }
 
 func (s *Service) handleSyncError(job *models.BangumiSyncJob, err error, now time.Time) {

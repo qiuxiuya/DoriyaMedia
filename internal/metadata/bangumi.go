@@ -51,13 +51,18 @@ const (
 )
 
 func NewBangumiClient(token, apiBase string, client *http.Client) *BangumiClient {
-	if strings.TrimSpace(apiBase) == "" {
+	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if apiBase == "" {
 		apiBase = "https://api.bgm.tv"
+	}
+	// 只填域名（例如 api.bgm.tv）时补全协议，和官方文档的 https 地址一致。
+	if !strings.Contains(apiBase, "://") {
+		apiBase = "https://" + apiBase
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &BangumiClient{Token: strings.TrimSpace(token), APIBase: strings.TrimRight(apiBase, "/"), client: client}
+	return &BangumiClient{Token: strings.TrimSpace(token), APIBase: apiBase, client: client}
 }
 
 func (c *BangumiClient) Enabled() bool { return c != nil && c.APIBase != "" }
