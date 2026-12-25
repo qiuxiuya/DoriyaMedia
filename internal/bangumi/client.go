@@ -236,19 +236,47 @@ func (c *Client) SetCollectionType(ctx context.Context, subjectID, collectionTyp
 // The v0 API has no delete/uncollect operation; the legacy collection endpoint
 // still provides it and accepts the same personal access token. A subject that
 // is already absent is treated as success.
+//
+// The legacy API reports application failures in the body of an HTTP 200
+// response (`{"code":401,"error":"Unauthorized"}`), so the body has to be
+// inspected instead of trusting the HTTP status alone.
 func (c *Client) DeleteCollection(ctx context.Context, subjectID int) error {
 	if subjectID <= 0 {
 		return fmt.Errorf("Bangumi 条目 ID 无效")
 	}
-	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/collection/%d", subjectID), nil, nil)
-	if err == nil {
+	data, err := c.doRequest(ctx, http.MethodDelete, fmt.Sprintf("/collection/%d", subjectID), nil)
+	if err != nil {
+		var ae *APIError
+		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return nil
 	}
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+	var ack struct {
+		Code             int    `json:"code"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
+	}
+	if json.Unmarshal(trimmed, &ack) != nil {
 		return nil
 	}
-	return err
+	if ack.Error == "" && ack.ErrorDescription == "" &&
+		(ack.Code == 0 || (ack.Code >= http.StatusOK && ack.Code < http.StatusMultipleChoices)) {
+		return nil
+	}
+	if ack.Code == http.StatusNotFound {
+		return nil
+	}
+	status := ack.Code
+	if status < 400 {
+		status = http.StatusBadRequest
+	}
+	body := strings.TrimSpace(ack.Error + " " + ack.ErrorDescription)
+	return &APIError{Status: status, Body: body}
 }
 
 // HasCollection checks the viewer's collection before creating one. If the
@@ -311,9 +339,13 @@ func (c *Client) MarkWatched(ctx context.Context, subjectID int, episodeIDs []in
 		fmt.Sprintf("/v0/users/-/collections/%d/episodes", subjectID), body, nil)
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+// doRequest performs one authenticated request and returns its raw body. The
+// HTTP status is the only error signal at this layer; a handful of legacy
+// endpoints report failures inside an HTTP 200 JSON body, so callers that need
+// to notice those read the bytes themselves.
+func (c *Client) doRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	if strings.TrimSpace(c.Token) == "" {
-		return fmt.Errorf("还没有设置 Bangumi 个人访问令牌")
+		return nil, fmt.Errorf("还没有设置 Bangumi 个人访问令牌")
 	}
 	var rdr io.Reader
 	if body != nil {
@@ -321,7 +353,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.APIBase+path, rdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
@@ -331,15 +363,23 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return &APIError{Status: resp.StatusCode, Body: string(data)}
+		return nil, &APIError{Status: resp.StatusCode, Body: string(data)}
+	}
+	return data, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+	data, err := c.doRequest(ctx, method, path, body)
+	if err != nil {
+		return err
 	}
 	if out == nil || len(bytes.TrimSpace(data)) == 0 {
 		return nil

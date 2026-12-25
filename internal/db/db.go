@@ -1446,6 +1446,56 @@ func (s *Store) LocalItemsByBGMIDs(ids []int) (map[int]LocalItemRef, error) {
 	return out, rows.Err()
 }
 
+// TitleBGMSubject pairs a Bangumi subject id with the local row that owns its
+// completion state. A multi-season show binds each season to its own subject,
+// while a single-subject show/movie maps its subject to the title row itself.
+type TitleBGMSubject struct {
+	SubjectID int
+	ItemID    int64
+	Type      string
+	Season    int
+}
+
+// TitleBGMSubjects lists every Bangumi subject carried by a title tree, with
+// the title's own row first and seasons in air order after it. A favorite is
+// stored on the title, so reconciling Bangumi must cover all of these subjects
+// rather than only the show's first-season id.
+func (s *Store) TitleBGMSubjects(titleID int64) ([]TitleBGMSubject, error) {
+	rows, err := s.DB.Query(`WITH RECURSIVE tree(id) AS (
+			SELECT ?
+			UNION
+			SELECT i.id FROM items i JOIN tree t ON i.parent_id = t.id
+		)
+		SELECT i.bgm_id, i.id, i.type, i.season
+		FROM items i
+		WHERE i.id IN (SELECT id FROM tree) AND i.bgm_id > 0
+		  AND i.type IN ('show', 'movie', 'season')
+		ORDER BY CASE i.type
+			WHEN 'show' THEN 0
+			WHEN 'movie' THEN 1
+			WHEN 'season' THEN 2
+			ELSE 3
+		END, i.season, i.id`, titleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TitleBGMSubject{}
+	seen := map[int]bool{}
+	for rows.Next() {
+		var subj TitleBGMSubject
+		if err := rows.Scan(&subj.SubjectID, &subj.ItemID, &subj.Type, &subj.Season); err != nil {
+			return nil, err
+		}
+		if subj.SubjectID <= 0 || seen[subj.SubjectID] {
+			continue
+		}
+		seen[subj.SubjectID] = true
+		out = append(out, subj)
+	}
+	return out, rows.Err()
+}
+
 // ItemChildren returns child items ordered by season/episode or name.
 func (s *Store) ItemChildren(parentID int64) ([]models.Item, error) {
 	rows, err := s.DB.Query(`SELECT `+itemCols+` FROM items WHERE parent_id=? ORDER BY season, episode, name`, parentID)

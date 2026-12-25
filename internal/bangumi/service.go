@@ -358,7 +358,18 @@ func (s *Service) EnqueueFavorite(userID, itemID int64) error {
 		}
 		target = parent
 	}
-	if target.BGMID <= 0 {
+	// A favorite belongs to the whole title, and a multi-season show may bind
+	// each season to its own Bangumi subject. Any bound subject makes the title
+	// syncable even when the title row itself carries no bgm_id.
+	subjects, err := s.Store.TitleBGMSubjects(target.ID)
+	if err != nil {
+		return err
+	}
+	subjectID := target.BGMID
+	if subjectID <= 0 && len(subjects) > 0 {
+		subjectID = subjects[0].SubjectID
+	}
+	if subjectID <= 0 {
 		return nil
 	}
 	fileID, ok, err := s.Store.FirstFileIDForItemTree(target.ID)
@@ -369,7 +380,7 @@ func (s *Service) EnqueueFavorite(userID, itemID int64) error {
 		return nil
 	}
 	if err := s.Store.EnqueueBangumiSync(userID, fileID, models.BangumiTargetFavorite,
-		target.BGMID, 0, 0, 0, time.Now()); err != nil {
+		subjectID, 0, 0, 0, time.Now()); err != nil {
 		return err
 	}
 	s.Wake()
@@ -730,6 +741,65 @@ func (s *Service) favoriteTitleForFile(fileID int64) (*models.Item, error) {
 	return it, nil
 }
 
+// favoriteTarget pairs one Bangumi subject with the local row whose completion
+// decides whether that subject should be archived as 看过.
+type favoriteTarget struct {
+	subjectID int
+	itemID    int64
+}
+
+// favoriteTargets collects every Bangumi subject a local title maps to: the
+// title's own subject, each season's bound subject, and the sequel subject of
+// later seasons that inherit the show's subject. A multi-season show is several
+// Bangumi subjects, so a favorite/unfavorite has to reconcile all of them.
+func (s *Service) favoriteTargets(ctx context.Context, title *models.Item, fallbackSubject int) ([]favoriteTarget, error) {
+	out := []favoriteTarget{}
+	seen := map[int]bool{}
+	add := func(subjectID int, itemID int64) {
+		if subjectID <= 0 || seen[subjectID] {
+			return
+		}
+		seen[subjectID] = true
+		out = append(out, favoriteTarget{subjectID: subjectID, itemID: itemID})
+	}
+	add(title.BGMID, title.ID)
+	bound, err := s.Store.TitleBGMSubjects(title.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bound {
+		add(b.SubjectID, b.ItemID)
+	}
+	var deferredErr error
+	if title.Type == "show" && title.BGMID > 0 {
+		children, childErr := s.Store.ItemChildren(title.ID)
+		if childErr != nil {
+			return nil, childErr
+		}
+		for i := range children {
+			se := &children[i]
+			if se.Type != "season" || se.BGMID > 0 || se.Season <= 1 || se.Season > 90 {
+				continue
+			}
+			resolved, resolveErr := s.Metadata.ResolveBangumiSeasonSubject(ctx, title.BGMID, se.Season)
+			if resolveErr != nil {
+				// Keep the subjects already collected: the primary season still
+				// converges, and returning the error makes the job retry so the
+				// sequel subject is picked up once the lookup succeeds.
+				deferredErr = resolveErr
+				continue
+			}
+			if resolved > 0 && resolved != title.BGMID {
+				add(resolved, se.ID)
+			}
+		}
+	}
+	// A job enqueued before a season was bound still names its subject; keep it
+	// so the toggle converges even if the local mapping changed in between.
+	add(fallbackSubject, title.ID)
+	return out, deferredErr
+}
+
 // syncFavoriteState reconciles Bangumi's collection with the current local
 // favorite and watch state. The job carries no "add/remove" action on purpose:
 // processing it reads the latest local state, so quick favorite/unfavorite
@@ -752,30 +822,45 @@ func (s *Service) syncFavoriteState(ctx context.Context, client *Client, userID,
 	if err != nil {
 		return err
 	}
-	completed, err := s.Store.TitleWatched(userID, title.ID)
-	if err != nil {
-		return err
+	targets, resolveErr := s.favoriteTargets(ctx, title, subjectID)
+	if len(targets) == 0 && resolveErr != nil {
+		return resolveErr
 	}
-	st, err := client.SubjectCollection(ctx, username, subjectID)
-	if err != nil {
-		return err
-	}
-	if completed {
-		if st != nil && st.Type == CollectionDone {
-			return nil
+	for _, t := range targets {
+		completed, err := s.Store.TitleWatched(userID, t.itemID)
+		if err != nil {
+			return err
 		}
-		return client.SetCollectionType(ctx, subjectID, CollectionDone)
-	}
-	if favored {
-		if st != nil && (st.Type == CollectionDone || st.Type == CollectionDoing) {
-			return nil
+		st, err := client.SubjectCollection(ctx, username, t.subjectID)
+		if err != nil {
+			return err
 		}
-		return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+		if completed {
+			if st != nil && st.Type == CollectionDone {
+				continue
+			}
+			if err := client.SetCollectionType(ctx, t.subjectID, CollectionDone); err != nil {
+				return err
+			}
+			continue
+		}
+		if favored {
+			if st != nil && (st.Type == CollectionDone || st.Type == CollectionDoing) {
+				continue
+			}
+			if err := client.SetCollectionType(ctx, t.subjectID, CollectionDoing); err != nil {
+				return err
+			}
+			continue
+		}
+		if st == nil || st.Type != CollectionDoing {
+			continue
+		}
+		if err := client.DeleteCollection(ctx, t.subjectID); err != nil {
+			return err
+		}
 	}
-	if st == nil || st.Type != CollectionDoing {
-		return nil
-	}
-	return client.DeleteCollection(ctx, subjectID)
+	return resolveErr
 }
 
 // syncMovieWatched applies a finished film's action. A film has no episode

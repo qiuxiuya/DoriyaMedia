@@ -634,6 +634,28 @@ func logApproxSeason(show, season *models.Item, sub *BgmSubject) {
 	log.Printf("Bangumi 季度识别: %q S%d → #%d《%s》", show.Name, season.Season, sub.ID, preferCN(sub.NameCN, sub.Name))
 }
 
+// ResolveBangumiSeasonSubject walks the Sequel chain from subjectID to the
+// subject that owns a later local season. A season bound to its own BGM id
+// does not need this; it is for shows that inherit the show's subject and let
+// progress sync resolve later seasons through sequel relations.
+func (m *Manager) ResolveBangumiSeasonSubject(ctx context.Context, subjectID, seasonNumber int) (int, error) {
+	if subjectID <= 0 || seasonNumber <= 1 {
+		return subjectID, nil
+	}
+	current := subjectID
+	for hop := 1; hop < seasonNumber; hop++ {
+		next, ok, err := m.nextSequelSubject(ctx, current)
+		if err != nil {
+			return 0, err
+		}
+		if !ok || next <= 0 || next == current {
+			return current, nil
+		}
+		current = next
+	}
+	return current, nil
+}
+
 // ResolveBangumiEpisode maps a local (season, episode) to the actual Bangumi
 // subject and chapter. seasonHops is how many sequel edges separate the given
 // subject from the target season (0 when subject is already that season).

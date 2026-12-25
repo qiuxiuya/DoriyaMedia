@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -651,6 +652,209 @@ func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
 	process()
 	if postedType != CollectionDone {
 		t.Fatalf("unfavorite completed show set type %d, want 看过(2)", postedType)
+	}
+}
+
+// A favorite belongs to the whole title. A multi-season show binds each season
+// to its own Bangumi subject, and episode progress may resolve later seasons
+// through the sequel chain, so unfavoriting must reconcile every subject —
+// leaving a season in 在看 is the bug this guards against.
+func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
+	bgmlimit.ResetForTest()
+	s, _ := newTestServiceWithDB(t)
+	u := addUserAndAccount(t, s, "alice")
+
+	src := &models.Source{Name: "local", Type: "local", Config: `{"root":"/tmp"}`}
+	if err := s.Store.CreateSource(src); err != nil {
+		t.Fatal(err)
+	}
+	lib := &models.Library{Name: "test", Type: "series", SourceID: src.ID, Path: "/", Providers: `["bgm"]`}
+	if err := s.Store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	mkShow := func(name string, showBGM, season2BGM int) (show, season2 *models.Item, file2 *models.MediaFile) {
+		t.Helper()
+		show = &models.Item{LibraryID: lib.ID, Type: "show", Name: name, BGMID: showBGM}
+		if err := s.Store.InsertItem(show); err != nil {
+			t.Fatal(err)
+		}
+		season1 := &models.Item{LibraryID: lib.ID, Type: "season", ParentID: &show.ID, Name: "S1", Season: 1}
+		if err := s.Store.InsertItem(season1); err != nil {
+			t.Fatal(err)
+		}
+		season2 = &models.Item{LibraryID: lib.ID, Type: "season", ParentID: &show.ID, Name: "S2", Season: 2, BGMID: season2BGM}
+		if err := s.Store.InsertItem(season2); err != nil {
+			t.Fatal(err)
+		}
+		ep1 := &models.Item{LibraryID: lib.ID, Type: "episode", ParentID: &season1.ID, Name: "E1", Season: 1, Episode: 1, SourceEpisode: 1}
+		if err := s.Store.InsertItem(ep1); err != nil {
+			t.Fatal(err)
+		}
+		ep2 := &models.Item{LibraryID: lib.ID, Type: "episode", ParentID: &season2.ID, Name: "E1", Season: 2, Episode: 1, SourceEpisode: 1}
+		if err := s.Store.InsertItem(ep2); err != nil {
+			t.Fatal(err)
+		}
+		for _, pair := range []struct {
+			ep   *models.Item
+			path string
+		}{{ep1, "/tmp/" + name + "-s1e1.mkv"}, {ep2, "/tmp/" + name + "-s2e1.mkv"}} {
+			f := &models.MediaFile{ItemID: pair.ep.ID, SourceID: src.ID, Path: pair.path, Size: 1, MTime: 1}
+			id, err := s.Store.UpsertFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.ID = id
+			if pair.ep == ep2 {
+				file2 = f
+			}
+		}
+		return show, season2, file2
+	}
+
+	boundShow, _, boundFile2 := mkShow("bound", 100, 200)
+	sequelShow, _, _ := mkShow("sequel", 300, 0)
+	seasonOnly, _, _ := mkShow("season-only", 0, 500)
+
+	var mu sync.Mutex
+	types := map[int]int{}
+	posted := map[int]int{}
+	deleted := []int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/users/alice/collections/"):
+			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/v0/users/alice/collections/"))
+			tp := types[id]
+			if tp == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": tp, "ep_status": 0,
+				"subject": map[string]any{"id": id, "eps": 12},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v0/users/-/collections/"):
+			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/v0/users/-/collections/"))
+			var body struct {
+				Type int `json:"type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			types[id] = body.Type
+			posted[id] = body.Type
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/collection/"):
+			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/collection/"))
+			deleted = append(deleted, id)
+			delete(types, id)
+			_, _ = w.Write([]byte(`{"code":200}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/subjects/300/subjects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 400, "type": 2, "relation": "续集"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/subjects/100/subjects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s.Cfg.BGM.APIBase = srv.URL
+
+	process := func() {
+		t.Helper()
+		if more, err := s.processOne(context.Background()); err != nil || !more {
+			t.Fatalf("processOne: more=%v err=%v", more, err)
+		}
+	}
+	reset := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		posted = map[int]int{}
+		deleted = nil
+	}
+	hasDeleted := func(id int) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, got := range deleted {
+			if got == id {
+				return true
+			}
+		}
+		return false
+	}
+	postedType := func(id int) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return posted[id]
+	}
+
+	// Unfavoriting a two-season show removes both bound subjects still in 在看.
+	types[100], types[200] = CollectionDoing, CollectionDoing
+	if err := s.EnqueueFavorite(u.ID, boundShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if !hasDeleted(100) || !hasDeleted(200) {
+		t.Fatalf("unfavorite deleted subjects = %v, want 100 and 200", deleted)
+	}
+
+	// Favoriting it marks both subjects 在看.
+	reset()
+	if err := s.Store.SetFavorite(u.ID, boundShow.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueFavorite(u.ID, boundShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if postedType(100) != CollectionDoing || postedType(200) != CollectionDoing {
+		t.Fatalf("favorite posted types = %v, want both 在看", posted)
+	}
+
+	// A finished second season goes to 看过 while the unfinished first season is
+	// removed from 在看.
+	reset()
+	if err := s.Store.ClearFavoriteTree(u.ID, boundShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.SaveProgress(&models.Progress{
+		UserID: u.ID, FileID: boundFile2.ID, ItemID: boundFile2.ItemID,
+		Position: 100, Duration: 100, Played: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	types[100], types[200] = CollectionDoing, CollectionDoing
+	if err := s.EnqueueFavorite(u.ID, boundShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if postedType(200) != CollectionDone {
+		t.Fatalf("finished season subject type = %d, want 看过(2)", postedType(200))
+	}
+	if !hasDeleted(100) || hasDeleted(200) {
+		t.Fatalf("unfavorite deleted subjects = %v, want only 100", deleted)
+	}
+
+	// A later season with no own id resolves through the sequel chain.
+	reset()
+	types[300], types[400] = CollectionDoing, CollectionDoing
+	if err := s.EnqueueFavorite(u.ID, sequelShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if !hasDeleted(300) || !hasDeleted(400) {
+		t.Fatalf("sequel unfavorite deleted subjects = %v, want 300 and 400", deleted)
+	}
+
+	// A title whose own row has no bgm id is still synced when a season carries one.
+	reset()
+	types[500] = CollectionDoing
+	if err := s.EnqueueFavorite(u.ID, seasonOnly.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if !hasDeleted(500) {
+		t.Fatalf("season-only unfavorite deleted subjects = %v, want 500", deleted)
 	}
 }
 
