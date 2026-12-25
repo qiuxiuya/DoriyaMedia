@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"doriyamedia/internal/media"
+	"doriyamedia/internal/ua"
 )
 
 // proxy_range.go: the progressive proxy exists so a source that cannot be
@@ -189,7 +190,7 @@ func proxyRemoteVia(w http.ResponseWriter, r *http.Request, target string, heade
 		req.Header.Set("Range", r.Header.Get("Range"))
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "DoriyaMedia/0.1")
+		req.Header.Set("User-Agent", ua.Browser)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -288,7 +289,7 @@ func probeSizeByRange(ctx context.Context, target string, headers map[string]str
 	}
 	req.Header.Set("Range", "bytes=0-0")
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "DoriyaMedia/0.1")
+		req.Header.Set("User-Agent", ua.Browser)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

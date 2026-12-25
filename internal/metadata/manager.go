@@ -20,6 +20,7 @@ import (
 	"doriyamedia/internal/db"
 	"doriyamedia/internal/models"
 	"doriyamedia/internal/source"
+	"doriyamedia/internal/ua"
 )
 
 type Manager struct {
@@ -2256,6 +2257,7 @@ func (m *Manager) saveURLImage(ctx context.Context, u string, itemID int64, kind
 	if err != nil {
 		return ""
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	resp, err := client.Do(req)
 	if err != nil {
 		return ""

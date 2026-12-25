@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"doriyamedia/internal/ua"
 )
 
 // check.go: "does this proxy actually work" as a question a settings page can
@@ -81,7 +83,7 @@ func CheckProxy(spec Spec, timeout time.Duration) Check {
 		out.Message = out.Err
 		return out
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DoriyaMedia")
+	req.Header.Set("User-Agent", ua.Browser)
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 	resp, err := client.Do(req)
 	out.LatencyMS = time.Since(began).Milliseconds()

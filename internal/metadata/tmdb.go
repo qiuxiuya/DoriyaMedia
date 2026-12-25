@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"doriyamedia/internal/ua"
 )
 
 // TMDB mounts its API under /3 and its images under /t/p. Both are fixed by the
@@ -221,6 +223,7 @@ func (t *TMDBClient) getFrom(ctx context.Context, base, path string, params map[
 	if err != nil {
 		return err
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	req.Header.Set("Accept", "application/json")
 	if t.authMode() == "bearer" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(t.APIKey))
@@ -477,6 +480,7 @@ func (t *TMDBClient) downloadImageFrom(ctx context.Context, base, imagePath, siz
 	if err != nil {
 		return nil, 0, err
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	resp, err := t.client.Do(req)
 	if err != nil {
 		return nil, 0, err

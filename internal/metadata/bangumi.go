@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"doriyamedia/internal/ua"
 )
 
 // Bangumi (bgm.tv) client. Two API generations are in use:
@@ -43,7 +45,7 @@ func (e errBGMAuth) Error() string {
 	return fmt.Sprintf("bgm: 接口拒绝(%d),可能是令牌无效或已被限流", e.code)
 }
 
-const bgmUserAgent = "DoriyaMedia/0.1 (https://github.com/doriyamedia)"
+const bgmUserAgent = ua.Browser
 
 // Subject types used by the Bangumi API.
 const (

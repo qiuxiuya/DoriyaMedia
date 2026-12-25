@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"doriyamedia/internal/ua"
 )
 
 // URLDriver serves a bare http(s) URL (the content of a .strm file).
@@ -24,6 +26,7 @@ func (d *URLDriver) Open(ctx context.Context, path string) (io.ReadCloser, error
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	resp, err := httpDo(ctx, req)
 	if err != nil {
 		return nil, err
@@ -36,7 +39,7 @@ func (d *URLDriver) Open(ctx context.Context, path string) (io.ReadCloser, error
 }
 
 func (d *URLDriver) ProbeURL(ctx context.Context, path string) (string, map[string]string, error) {
-	return path, nil, nil
+	return path, ensureDefaultUA(nil), nil
 }
 
 func (d *URLDriver) HasDirect() bool { return true }

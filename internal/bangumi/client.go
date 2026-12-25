@@ -12,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"doriyamedia/internal/ua"
 )
 
-const userAgent = "DoriyaMedia/0.1 (https://github.com/doriyamedia)"
+const userAgent = ua.Browser
 
 // APIError keeps the HTTP status so the sync service can distinguish a dead
 // token or a missing mapping from a temporary upstream failure.

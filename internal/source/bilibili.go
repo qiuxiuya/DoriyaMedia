@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"doriyamedia/internal/netproxy"
+	"doriyamedia/internal/ua"
 )
 
 // bilibili.go: bilibili's licensed anime (番剧 / PGC) as a storage source.
@@ -44,8 +45,7 @@ import (
 // against an episode's cid.
 const (
 	biliReferer = "https://www.bilibili.com/"
-	biliUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-		"(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	biliUA      = ua.Browser
 	// biliMaxFollowPages bounds the 我的追番 listing. A follow list can be
 	// thousands long and the file browser has no paging; walking all of it on
 	// every directory listing is a good way to meet the risk control.

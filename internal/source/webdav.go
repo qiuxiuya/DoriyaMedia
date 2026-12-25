@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"doriyamedia/internal/ua"
 )
 
 // WebDAVDriver talks to a standard WebDAV server (Alist/OpenList dav, rclone serve webdav, ...).
@@ -35,6 +37,7 @@ func (d *WebDAVDriver) newReq(ctx context.Context, method, u string, body io.Rea
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	if a, ok := d.auth(); ok {
 		req.Header.Set("Authorization", a)
 	}
@@ -186,7 +189,7 @@ func (d *WebDAVDriver) ProbeURL(ctx context.Context, path string) (string, map[s
 	if a, ok := d.auth(); ok {
 		hdrs["Authorization"] = a
 	}
-	return joinURL(d.Base, path), hdrs, nil
+	return joinURL(d.Base, path), ensureDefaultUA(hdrs), nil
 }
 
 func (d *WebDAVDriver) HasDirect() bool { return false }

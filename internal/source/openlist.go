@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"doriyamedia/internal/ua"
 )
 
 // OpenListDriver talks to OpenList / AList v3 HTTP API (/api/fs/list, /api/fs/get).
@@ -46,6 +48,7 @@ func (d *OpenListDriver) call(ctx context.Context, api string, payload any) (jso
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", ua.Browser)
 	if d.Token != "" {
 		req.Header.Set("Authorization", d.Token)
 	}
@@ -193,6 +196,7 @@ func (d *OpenListDriver) Open(ctx context.Context, path string) (io.ReadCloser, 
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", ua.Browser)
 	for k, v := range hdrs {
 		req.Header.Set(k, v)
 	}
@@ -208,7 +212,11 @@ func (d *OpenListDriver) Open(ctx context.Context, path string) (io.ReadCloser, 
 }
 
 func (d *OpenListDriver) ProbeURL(ctx context.Context, path string) (string, map[string]string, error) {
-	return d.resolve(ctx, path)
+	raw, hdrs, err := d.resolve(ctx, path)
+	if err != nil {
+		return "", nil, err
+	}
+	return raw, ensureDefaultUA(hdrs), nil
 }
 
 func (d *OpenListDriver) HasDirect() bool { return true }
