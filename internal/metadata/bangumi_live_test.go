@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -160,5 +161,57 @@ func TestEnsureSeasonBGMIdentifiesSecondSeason(t *testing.T) {
 	}
 	if reloaded.BGMID != 118335 {
 		t.Fatalf("stored season BGMID = %d, want 118335", reloaded.BGMID)
+	}
+}
+
+func TestResolveBangumiEpisodeAcrossSplitParts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v0/subjects/500/subjects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 600, "type": 2, "relation": "续集", "name": "Part 2"},
+			})
+		case "/v0/subjects/600/subjects":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case "/v0/episodes":
+			id := r.URL.Query().Get("subject_id")
+			base := 0
+			switch id {
+			case "500":
+				base = 500
+			case "600":
+				base = 600
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}, "total": 0})
+				return
+			}
+			data := []map[string]any{}
+			for i := 1; i <= 4; i++ {
+				data = append(data, map[string]any{
+					"id": base + i, "type": 0, "ep": i, "sort": i, "name": fmt.Sprintf("%s-%d", id, i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "total": len(data)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	m := NewManager(nil, testBGMConfig(srv.URL))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	subjectID, episodeID, err := m.ResolveBangumiEpisode(ctx, 500, 0, 2)
+	if err != nil || subjectID != 500 || episodeID != 502 {
+		t.Fatalf("Part1 ep2 = (%d,%d,%v), want (500,502)", subjectID, episodeID, err)
+	}
+	// Local season numbers both parts continuously: ep6 is Part 2's ep2.
+	subjectID, episodeID, err = m.ResolveBangumiEpisode(ctx, 500, 0, 6)
+	if err != nil || subjectID != 600 || episodeID != 602 {
+		t.Fatalf("Part2 ep2 = (%d,%d,%v), want (600,602)", subjectID, episodeID, err)
+	}
+	if _, _, err := m.ResolveBangumiEpisode(ctx, 500, 0, 9); err == nil {
+		t.Fatal("out-of-range episode should not resolve")
 	}
 }

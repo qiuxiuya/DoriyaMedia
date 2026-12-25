@@ -58,6 +58,7 @@ type Manager struct {
 	// download its own list 24 times.
 	seasonMu    sync.Mutex
 	seasonCts   map[int]map[int]int
+	seasonAirs  map[int]map[int]string
 	seasonCalls map[int]*tmdbSeasonsCall
 	seasonEps   map[string]*TMDBSeasonDetail
 	seasonFts   map[string]*tmdbSeasonFetch
@@ -284,6 +285,11 @@ func (m *Manager) bgmImageHTTPClient(timeout time.Duration) *http.Client {
 
 func (m *Manager) bgm() *BangumiClient {
 	c := m.Cfg.BGM
+	gap := c.RequestGapMS
+	if gap <= 0 {
+		gap = 350
+	}
+	bgmPacer.setGap(time.Duration(gap) * time.Millisecond)
 	client := NewBangumiClient(c.Token, c.APIBase, m.bgmHTTPClient(60*time.Second))
 	client.ImageHTTP = m.bgmImageHTTPClient(20 * time.Second)
 	return client
@@ -414,6 +420,15 @@ func (p *pacer) wait() {
 		time.Sleep(d)
 	}
 	p.last = time.Now()
+}
+
+func (p *pacer) setGap(d time.Duration) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.gap = d
+	p.mu.Unlock()
 }
 
 var (
@@ -574,7 +589,7 @@ func (m *Manager) EnrichLibrary(lib *models.Library, report func(done, total int
 // episodes asks for the current lists instead of reusing the previous scan's.
 func (m *Manager) resetSeasonCache() {
 	m.seasonMu.Lock()
-	m.seasonCts, m.seasonEps = nil, nil
+	m.seasonCts, m.seasonAirs, m.seasonEps = nil, nil, nil
 	m.seasonMu.Unlock()
 }
 
@@ -1155,10 +1170,15 @@ func (m *Manager) tmdbSeasonCounts(ctx context.Context, tvID int) map[int]int {
 
 	throttle("tmdb")
 	var counts map[int]int
+	var airs map[int]string
 	if d, err := m.tmdb().TVDetail(ctx, tvID); err == nil && d != nil && len(d.Seasons) > 0 {
 		counts = make(map[int]int, len(d.Seasons))
+		airs = make(map[int]string, len(d.Seasons))
 		for _, s := range d.Seasons {
 			counts[s.SeasonNumber] = s.EpisodeCount
+			if ad := strings.TrimSpace(s.AirDate); ad != "" {
+				airs[s.SeasonNumber] = ad
+			}
 		}
 	}
 
@@ -1167,10 +1187,95 @@ func (m *Manager) tmdbSeasonCounts(ctx context.Context, tvID int) map[int]int {
 	if counts != nil {
 		m.seasonCts[tvID] = counts
 	}
+	if len(airs) > 0 {
+		if m.seasonAirs == nil {
+			m.seasonAirs = map[int]map[int]string{}
+		}
+		m.seasonAirs[tvID] = airs
+	}
 	call.counts = counts
 	close(call.done)
 	m.seasonMu.Unlock()
 	return counts
+}
+
+// tmdbSeasonAirDates returns each numbered season's premiere date for one show,
+// cached for the run alongside the episode counts. The same TV detail request
+// fills both maps.
+func (m *Manager) tmdbSeasonAirDates(ctx context.Context, tvID int) map[int]string {
+	m.tmdbSeasonCounts(ctx, tvID)
+	m.seasonMu.Lock()
+	defer m.seasonMu.Unlock()
+	return m.seasonAirs[tvID]
+}
+
+// seasonAirDate resolves one season's reference premiere date from TMDB: the
+// show's season list first, then the season detail's own air_date or its first
+// episode. Empty when TMDB is unavailable or has no date for this season.
+func (m *Manager) seasonAirDate(ctx context.Context, show *models.Item, seasonNum int) string {
+	if show == nil || seasonNum <= 0 || show.TMDBID <= 0 || !m.tmdb().Enabled() {
+		return ""
+	}
+	if airs := m.tmdbSeasonAirDates(ctx, show.TMDBID); airs != nil {
+		if d := strings.TrimSpace(airs[seasonNum]); d != "" {
+			return d
+		}
+	}
+	if sd := m.tmdbSeason(ctx, show.TMDBID, seasonNum); sd != nil {
+		if d := strings.TrimSpace(sd.AirDate); d != "" {
+			return d
+		}
+		best := ""
+		for _, e := range sd.Episodes {
+			if d := strings.TrimSpace(e.AirDate); d != "" && (best == "" || d < best) {
+				best = d
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	return ""
+}
+
+// seasonMatchReference returns the premiere date and year used to identify a
+// season's Bangumi subject. TMDB's season premiere is authoritative because
+// later-season folders rarely carry a usable season number; the season row's
+// own air date and its episodes are local fallbacks. For season > 1 the show's
+// first-air year is deliberately not used: matching a later season against
+// season 1's year would pick the base subject.
+func (m *Manager) seasonMatchReference(ctx context.Context, show, season *models.Item) (airDate string, year int) {
+	if season != nil {
+		airDate = strings.TrimSpace(season.AirDate)
+	}
+	if airDate == "" && season != nil {
+		airDate = m.seasonAirDate(ctx, show, season.Season)
+	}
+	if airDate == "" && season != nil && m.Store != nil {
+		if children, err := m.Store.ItemChildren(season.ID); err == nil {
+			for i := range children {
+				if children[i].Type != "episode" {
+					continue
+				}
+				d := strings.TrimSpace(children[i].AirDate)
+				if d != "" && (airDate == "" || d < airDate) {
+					airDate = d
+				}
+			}
+		}
+	}
+	if airDate != "" {
+		if y := yearFromDate(airDate); y > 0 {
+			return airDate, y
+		}
+	}
+	if season != nil && season.Year > 0 {
+		return "", season.Year
+	}
+	if (season == nil || season.Season <= 1) && show != nil {
+		return "", show.Year
+	}
+	return "", 0
 }
 
 // tmdbSeason lists one season's episodes, cached for the run. A 12-episode
@@ -2103,6 +2208,15 @@ func (m *Manager) tryEpisodeBGM(ctx context.Context, ep *models.Item, show, seas
 			return false
 		}
 		picked = matchEpisodeMeta(eps, num, preferEp)
+	}
+	// A split-cour Part 2 is a separate Bangumi subject; when this season maps
+	// to Part 1, translate the episode number to the later part before giving up.
+	if picked == nil {
+		if ps, pn, ok, err := m.partTarget(ctx, subjectID, num); err == nil && ok && (ps != subjectID || pn != num) {
+			if peps, err := m.BangumiEpisodes(ctx, ps); err == nil {
+				picked = matchEpisodeMeta(peps, pn, true)
+			}
+		}
 	}
 	if picked == nil {
 		return false

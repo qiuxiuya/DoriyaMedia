@@ -400,12 +400,14 @@ type TMDBTVDetail struct {
 
 // TMDBSeasonSummary is one entry of a show's season list.
 type TMDBSeasonSummary struct {
-	SeasonNumber int `json:"season_number"`
-	EpisodeCount int `json:"episode_count"`
+	SeasonNumber int    `json:"season_number"`
+	EpisodeCount int    `json:"episode_count"`
+	AirDate      string `json:"air_date"`
 }
 
 type TMDBSeasonDetail struct {
 	SeasonNumber int           `json:"season_number"`
+	AirDate      string        `json:"air_date"`
 	Episodes     []TMDBEpisode `json:"episodes"`
 }
 

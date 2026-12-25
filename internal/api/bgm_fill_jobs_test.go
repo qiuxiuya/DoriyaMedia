@@ -127,4 +127,45 @@ func TestLibraryAutoFillBGMJobProgress(t *testing.T) {
 	if got.BGMID != 501 {
 		t.Fatalf("movie bgm_id = %d, want 501", got.BGMID)
 	}
+
+	// Filled listings expose the same item after it has a BGM id.
+	req := httptest.NewRequest(http.MethodGet, "/api/libraries/"+itoa(lib.ID)+"/bgm-missing?status=filled", nil)
+	req.AddCookie(&http.Cookie{Name: cookieName, Value: "admintoken"})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filled list = %d: %s", rec.Code, rec.Body.String())
+	}
+	var filled struct {
+		Status string `json:"status"`
+		Total  int    `json:"total"`
+		Items  []struct {
+			ID    int64 `json:"id"`
+			BGMID int   `json:"bgm_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &filled); err != nil {
+		t.Fatal(err)
+	}
+	if filled.Status != "filled" || filled.Total != 1 || len(filled.Items) != 1 ||
+		filled.Items[0].ID != movie.ID || filled.Items[0].BGMID != 501 {
+		t.Fatalf("filled list = %+v", filled)
+	}
+
+	// A filled mapping can be manually changed through the bind endpoint.
+	bindReq := httptest.NewRequest(http.MethodPost, "/api/items/"+itoa(movie.ID)+"/bgm-id",
+		strings.NewReader(`{"bgm_id":777}`))
+	bindReq.AddCookie(&http.Cookie{Name: cookieName, Value: "admintoken"})
+	bindRec := httptest.NewRecorder()
+	handler.ServeHTTP(bindRec, bindReq)
+	if bindRec.Code != http.StatusOK {
+		t.Fatalf("manual bind = %d: %s", bindRec.Code, bindRec.Body.String())
+	}
+	got, err = store.ItemByID(movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BGMID != 777 {
+		t.Fatalf("movie bgm_id after manual bind = %d, want 777", got.BGMID)
+	}
 }

@@ -3,13 +3,25 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
+	"doriyamedia/internal/metadata"
 	"doriyamedia/internal/models"
 )
 
-// handleLibraryMissingBGM lists the titles in one library whose Bangumi subject
-// id is still empty, so the settings dialog can show them with a manual input.
+// bgmLibraryStatus reports which half of a library's BGM-id list the caller
+// asked for: "missing" (the default) or "filled".
+func bgmLibraryStatus(r *http.Request) (filled bool, status string) {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("status")), "filled") {
+		return true, "filled"
+	}
+	return false, "missing"
+}
+
+// handleLibraryMissingBGM lists a library's titles with (or, for
+// status=filled, without) a missing Bangumi subject id, so the settings dialog
+// can show either half with a manual input.
 func (s *Server) handleLibraryMissingBGM(w http.ResponseWriter, r *http.Request, user *models.User) {
 	id, _ := pathID(r)
 	lib, err := s.Store.LibraryByID(id)
@@ -17,12 +29,20 @@ func (s *Server) handleLibraryMissingBGM(w http.ResponseWriter, r *http.Request,
 		fail(w, 404, "媒体库不存在")
 		return
 	}
-	items, err := s.Metadata.MissingBGMItems(lib.ID)
+	filled, status := bgmLibraryStatus(r)
+	var (
+		items []metadata.BGMMissingItem
+	)
+	if filled {
+		items, err = s.Metadata.FilledBGMItems(lib.ID)
+	} else {
+		items, err = s.Metadata.MissingBGMItems(lib.ID)
+	}
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
+	writeJSON(w, 200, map[string]any{"items": items, "total": len(items), "status": status})
 }
 
 // bgmFillJob is the in-memory progress of one library's id-only fill pass.
@@ -76,6 +96,7 @@ func (s *Server) handleLibraryAutoFillBGM(w http.ResponseWriter, r *http.Request
 		fail(w, 404, "媒体库不存在")
 		return
 	}
+	filled, _ := bgmLibraryStatus(r)
 	s.bgmFillMu.Lock()
 	if s.bgmFillJobs == nil {
 		s.bgmFillJobs = map[int64]*bgmFillJob{}
@@ -90,18 +111,27 @@ func (s *Server) handleLibraryAutoFillBGM(w http.ResponseWriter, r *http.Request
 	s.bgmFillJobs[lib.ID] = job
 	s.bgmFillMu.Unlock()
 
-	go s.runBGMFill(lib, job)
+	go s.runBGMFill(lib, job, filled)
 	writeJSON(w, 200, s.bgmFillStatus(lib.ID))
 }
 
-func (s *Server) runBGMFill(lib *models.Library, job *bgmFillJob) {
+func (s *Server) runBGMFill(lib *models.Library, job *bgmFillJob, filledOnly bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
-	res, err := s.Metadata.FillMissingBGMIDsWithProgress(ctx, lib, func(done, total int) {
+	progress := func(done, total int) {
 		s.bgmFillMu.Lock()
 		job.Done, job.Total = done, total
 		s.bgmFillMu.Unlock()
-	})
+	}
+	var (
+		res metadata.BGMFillResult
+		err error
+	)
+	if filledOnly {
+		res, err = s.Metadata.RefillBGMIDsWithProgress(ctx, lib, progress)
+	} else {
+		res, err = s.Metadata.FillMissingBGMIDsWithProgress(ctx, lib, progress)
+	}
 	s.bgmFillMu.Lock()
 	job.Running = false
 	job.Finished = true

@@ -31,6 +31,14 @@ let disposed = false
 
 const season = computed(() => data.value?.item)
 const episodes = computed(() => data.value?.episodes || [])
+const seasonBgmID = computed(() => {
+  const s = season.value
+  if (!s) return 0
+  if (s.bgm_id) return s.bgm_id
+  // Season 1 inherits the show's Bangumi subject when it has no own id.
+  if (Number(s.season || 1) <= 1 && show.value?.bgm_id) return show.value.bgm_id
+  return 0
+})
 const heroStill = computed(() => {
   const ep = episodes.value.find((e) => e.still_path || e.backdrop_path)
   if (!ep) return ''
@@ -190,6 +198,16 @@ onMounted(load)
             <span class="badge plain">{{ episodes.length }} 集</span>
             <span v-if="show?.year" class="badge plain">{{ show.year }}</span>
             <span v-if="show?.rating" class="badge rating"><AppIcon name="star" :size="11" filled />{{ Number(show.rating).toFixed(1) }}</span>
+            <a
+              v-if="seasonBgmID"
+              class="badge plain bgm-id-badge"
+              :href="`https://bgm.tv/subject/${seasonBgmID}`"
+              target="_blank" rel="noopener noreferrer"
+              :title="season?.bgm_id ? '在 Bangumi 打开该条目' : '继承自剧集的 Bangumi 条目'"
+            >
+              <AppIcon name="link" :size="11" /> Bangumi #{{ seasonBgmID }}
+            </a>
+            <span v-else class="badge plain bgm-id-missing">BGM ID 未匹配</span>
           </div>
           <p v-if="show?.overview" class="ov clamp-3">{{ show.overview }}</p>
           <div v-if="favoriteId" class="season-actions">
@@ -323,6 +341,9 @@ onMounted(load)
 .crumb a:hover { color: var(--text-1); }
 .title { margin-bottom: 10px; text-shadow: 0 6px 30px rgba(0, 0, 0, 0.6); }
 .meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 12px; }
+.bgm-id-badge { text-decoration: none; }
+.bgm-id-badge:hover { color: var(--brand); border-color: var(--brand); }
+.bgm-id-missing { color: var(--text-4); }
 .ov { color: var(--text-2); font-size: var(--fs-14); line-height: 1.66; max-width: 72ch; margin: 0; }
 .season-actions { display: flex; gap: 10px; margin-top: 14px; }
 .btn.fav { --btn-bg: rgba(255, 255, 255, 0.1); --btn-line: rgba(255, 255, 255, 0.22); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }

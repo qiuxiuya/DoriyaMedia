@@ -28,6 +28,18 @@ func (m *Manager) FillMissingBGMIDs(ctx context.Context, lib *models.Library) (B
 // and again after each processed title, so a dialog can show live progress
 // without polling the folder again.
 func (m *Manager) FillMissingBGMIDsWithProgress(ctx context.Context, lib *models.Library, progress func(done, total int)) (BGMFillResult, error) {
+	return m.fillBGMIDsWithProgress(ctx, lib, false, progress)
+}
+
+// RefillBGMIDsWithProgress re-runs matching over the titles that already have a
+// Bangumi subject id, overwriting the id when a match is found. A title whose
+// rematch fails keeps its current id, so a failed pass never erases a manual or
+// earlier mapping.
+func (m *Manager) RefillBGMIDsWithProgress(ctx context.Context, lib *models.Library, progress func(done, total int)) (BGMFillResult, error) {
+	return m.fillBGMIDsWithProgress(ctx, lib, true, progress)
+}
+
+func (m *Manager) fillBGMIDsWithProgress(ctx context.Context, lib *models.Library, filledOnly bool, progress func(done, total int)) (BGMFillResult, error) {
 	var res BGMFillResult
 	if lib == nil {
 		return res, fmt.Errorf("媒体库不存在")
@@ -35,7 +47,15 @@ func (m *Manager) FillMissingBGMIDsWithProgress(ctx context.Context, lib *models
 	if !m.bgm().Enabled() {
 		return res, fmt.Errorf("Bangumi 未配置")
 	}
-	items, err := m.Store.MissingBGMItems(lib.ID)
+	var (
+		items []models.Item
+		err   error
+	)
+	if filledOnly {
+		items, err = m.Store.FilledBGMItems(lib.ID)
+	} else {
+		items, err = m.Store.MissingBGMItems(lib.ID)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -66,6 +86,7 @@ func (m *Manager) FillMissingBGMIDsWithProgress(ctx context.Context, lib *models
 // fillMissingBGMID resolves and stores the Bangumi subject for one title.
 func (m *Manager) fillMissingBGMID(ctx context.Context, it *models.Item) (bool, error) {
 	name, original, year, season := it.Name, it.OriginalTitle, it.Year, 0
+	airDate := ""
 	switch it.Type {
 	case "movie":
 		// season 0 selects the movie search path.
@@ -79,14 +100,23 @@ func (m *Manager) fillMissingBGMID(ctx context.Context, it *models.Item) (bool, 
 		if err != nil || show.Type != "show" {
 			return false, nil
 		}
-		name, original, year, season = show.Name, show.OriginalTitle, show.Year, it.Season
+		season = it.Season
+		if season > 90 {
+			// Special/bonus folders are stored as a high pseudo-season and have
+			// no Bangumi season subject; searching "第94季" can never succeed.
+			return false, nil
+		}
 		if season <= 1 {
 			season = 1
 		}
+		name, original = show.Name, show.OriginalTitle
+		// The season's own TMDB premiere identifies its Bangumi entry; using
+		// the show's first-air year would match the season-1 subject instead.
+		airDate, year = m.seasonMatchReference(ctx, show, it)
 	default:
 		return false, nil
 	}
-	sub, err := m.searchBGMBest(ctx, name, original, year, season)
+	sub, err := m.searchBGMBestDated(ctx, name, original, year, airDate, season)
 	if err != nil {
 		return false, err
 	}
@@ -146,6 +176,19 @@ func (m *Manager) MissingBGMItems(libraryID int64) ([]BGMMissingItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	return m.bgmItemsWithShow(items), nil
+}
+
+// FilledBGMItems lists a library's titles that already have a Bangumi subject.
+func (m *Manager) FilledBGMItems(libraryID int64) ([]BGMMissingItem, error) {
+	items, err := m.Store.FilledBGMItems(libraryID)
+	if err != nil {
+		return nil, err
+	}
+	return m.bgmItemsWithShow(items), nil
+}
+
+func (m *Manager) bgmItemsWithShow(items []models.Item) []BGMMissingItem {
 	out := make([]BGMMissingItem, 0, len(items))
 	shows := map[int64]*models.Item{}
 	for _, it := range items {
@@ -165,5 +208,5 @@ func (m *Manager) MissingBGMItems(libraryID int64) ([]BGMMissingItem, error) {
 		}
 		out = append(out, row)
 	}
-	return out, nil
+	return out
 }

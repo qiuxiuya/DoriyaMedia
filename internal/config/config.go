@@ -226,6 +226,11 @@ type BGMTV struct {
 	// burst 3, matching the conservative practice of other Bangumi clients.
 	RateLimit float64 `json:"rate_limit"`
 	RateBurst int     `json:"rate_burst"`
+	// RequestGapMS is the minimum spacing between two Bangumi requests. The
+	// token bucket allows a burst; this pacer prevents those tokens from being
+	// spent back to back. Defaults to 350ms (~2.8 req/s); lower it only when
+	// the cloud budget (about 300 requests/minute/IP) is known to allow it.
+	RequestGapMS int `json:"request_gap_ms"`
 
 	// AnimeAutoComplete marks a subject as 看过 once every main episode has been
 	// watched. Default off so the user can still mark completion and write a
@@ -440,6 +445,7 @@ func Defaults() *Config {
 			Proxy:                DefaultTMDBProxy,
 			RateLimit:            1,
 			RateBurst:            3,
+			RequestGapMS:         350,
 			AnimeAutoComplete:    false,
 			MovieAutoComplete:    true,
 			FavoriteMarkWatching: true,
@@ -545,6 +551,15 @@ func (c *Config) normalize() {
 	}
 	if c.BGM.RateBurst > 20 {
 		c.BGM.RateBurst = 20
+	}
+	if c.BGM.RequestGapMS <= 0 {
+		c.BGM.RequestGapMS = 350
+	}
+	if c.BGM.RequestGapMS < 50 {
+		c.BGM.RequestGapMS = 50
+	}
+	if c.BGM.RequestGapMS > 5000 {
+		c.BGM.RequestGapMS = 5000
 	}
 	if c.Playback.ForceMode == "" {
 		c.Playback.ForceMode = "auto"

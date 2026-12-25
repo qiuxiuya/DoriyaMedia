@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"doriyamedia/internal/models"
 )
@@ -200,11 +201,9 @@ func stripSeasonSuffix(title string) string {
 	return trimmed
 }
 
-// candidateSeasonAdjustment returns the score adjustment for a candidate and
-// whether it may be used at all for the requested season. A candidate that
-// explicitly declares another season is rejected rather than merely penalised:
-// season 1 and season 2 have nearly identical titles and otherwise tie.
-func candidateSeasonAdjustment(name, nameCN string, target int) (int, bool) {
+// declaredSeasons lists the seasons a subject's titles explicitly name. Both
+// the original and the Chinese title are consulted; duplicates collapse.
+func declaredSeasons(name, nameCN string) []int {
 	var declared []int
 	if n, ok := explicitSeasonFromTitle(name); ok {
 		declared = append(declared, n)
@@ -220,6 +219,15 @@ func candidateSeasonAdjustment(name, nameCN string, target int) (int, bool) {
 			declared = append(declared, n)
 		}
 	}
+	return declared
+}
+
+// candidateSeasonAdjustment returns the score adjustment for a candidate and
+// whether it may be used at all for the requested season. A candidate that
+// explicitly declares another season is rejected rather than merely penalised:
+// season 1 and season 2 have nearly identical titles and otherwise tie.
+func candidateSeasonAdjustment(name, nameCN string, target int) (int, bool) {
+	declared := declaredSeasons(name, nameCN)
 	if len(declared) > 0 {
 		for _, d := range declared {
 			if d == target {
@@ -238,36 +246,164 @@ func candidateSeasonAdjustment(name, nameCN string, target int) (int, bool) {
 	return 0, false
 }
 
+// prefixClose reports whether two normalized titles share enough of a leading
+// run. Bangumi sequels usually add a suffix or replacement subtitle instead of
+// declaring a season ("CLANNAD 〜AFTER STORY〜", "五等分の花嫁∬"), so a candidate
+// can start with the query (or vice versa) and still be the right entry when
+// the premiere date confirms it.
+func prefixClose(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ra, rb := []rune(a), []rune(b)
+	shorter, longer := ra, rb
+	if len(shorter) > len(longer) {
+		shorter, longer = longer, shorter
+	}
+	if len(shorter) < 2 {
+		return false
+	}
+	n := 0
+	for n < len(shorter) && shorter[n] == longer[n] {
+		n++
+	}
+	if n == len(shorter) {
+		return true
+	}
+	return n >= 4 && float64(n) >= 0.6*float64(len(longer))
+}
+
+// parseSeasonDate parses a Bangumi/TMDB YYYY-MM-DD date. Partial dates fail
+// and let callers fall back to the year stored beside them.
+func parseSeasonDate(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 10 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02", s[:10])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// candidateDateBonus compares a candidate's Bangumi air date with the premiere
+// reference (TMDB's season air date, or its year as a fallback). strong reports
+// a match close enough to identify a season whose title does not declare one;
+// a distant same-year OVA/PV is deliberately not strong.
+func candidateDateBonus(airDate string, refYear int, r BgmSubject) (bonus int, strong bool) {
+	ref, rok := parseSeasonDate(airDate)
+	cand, cok := parseSeasonDate(r.EndDate)
+	if rok && cok {
+		diff := int(ref.Sub(cand).Hours() / 24)
+		if diff < 0 {
+			diff = -diff
+		}
+		switch {
+		case diff <= 45:
+			return 45, true
+		case diff <= 180:
+			return 30, true
+		case ref.Year() == cand.Year():
+			return 20, true
+		case diff <= 400:
+			return 5, false
+		}
+		return 0, false
+	}
+	if rok && r.Year > 0 {
+		if r.Year == ref.Year() {
+			return 30, true
+		}
+		return 0, false
+	}
+	if refYear > 0 && r.Year == refYear {
+		return 30, true
+	}
+	return 0, false
+}
+
+// isPromoSubject filters PV/CM/misc entries that Bangumi also classifies as
+// anime. They match a franchise title and even a season keyword, but must not
+// become a season's subject.
+func isPromoSubject(r BgmSubject) bool {
+	p := strings.TrimSpace(r.Platform)
+	if p == "PV" || p == "CM" || p == "其他" {
+		return true
+	}
+	t := strings.ToLower(r.Name + " " + r.NameCN)
+	for _, kw := range []string{" pv", " cm", "pv「", "预告", "先导", "ティザー", "teaser", "trailer"} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // pickBGMSeason is pickBGM with season awareness. The base title (season
 // marker stripped) must still resemble the query, so a season 2 hit cannot win
 // just because its suffix matches.
 func pickBGMSeason(query string, year, season int, results []BgmSubject) int {
+	return pickBGMSeasonDated(query, year, "", season, results)
+}
+
+// pickBGMSeasonDated is pickBGMSeason with a premiere date reference. Bangumi
+// sequel entries often carry no season number at all, so a candidate whose
+// air date matches the reference may be accepted without an explicit season
+// declaration; a candidate declaring a different season is still rejected.
+func pickBGMSeasonDated(query string, year int, airDate string, season int, results []BgmSubject) int {
 	nq := normTitle(query)
 	best, bestScore := -1, 0
 	for i, r := range results {
 		if r.Type != 0 && r.Type != BgmTypeAnime && r.Type != BgmTypeReal {
 			continue
 		}
+		if isPromoSubject(r) {
+			continue
+		}
 		baseCN := normTitle(stripSeasonSuffix(r.NameCN))
 		baseOrig := normTitle(stripSeasonSuffix(r.Name))
-		score := 20
+		baseScore := 20
 		switch {
 		case baseCN != "" && baseCN == nq, baseOrig != "" && baseOrig == nq:
-			score = 100
+			baseScore = 100
 		case nearMatch(baseCN, nq), nearMatch(baseOrig, nq),
 			titleClose(baseCN, nq), titleClose(baseOrig, nq):
-			score = 60
+			baseScore = 60
+		case prefixClose(baseCN, nq), prefixClose(baseOrig, nq):
+			baseScore = 55
 		}
+		if baseScore < 55 {
+			continue
+		}
+		declared := declaredSeasons(r.Name, r.NameCN)
+		adj := 0
+		if len(declared) > 0 {
+			matched := false
+			for _, d := range declared {
+				if d == season {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			adj = 45
+		}
+		bonus, strong := candidateDateBonus(airDate, year, r)
+		if len(declared) == 0 && season > 1 && !strong {
+			continue
+		}
+		switch strings.TrimSpace(r.Platform) {
+		case "TV":
+			bonus += 5
+		case "OVA", "OAD", "剧场版":
+			bonus -= 10
+		}
+		score := baseScore + adj + bonus
 		if score < 60 {
 			continue
-		}
-		adj, ok := candidateSeasonAdjustment(r.Name, r.NameCN, season)
-		if !ok {
-			continue
-		}
-		score += adj
-		if year > 0 && r.Year == year {
-			score += 30
 		}
 		if score > bestScore {
 			best, bestScore = i, score
@@ -280,6 +416,12 @@ func pickBGMSeason(query string, year, season int, results []BgmSubject) int {
 // that name the season are tried first because the search engine ranks the
 // base entry first for a bare title.
 func (m *Manager) searchBGMForSeason(ctx context.Context, query string, year, season int) (*BgmSubject, error) {
+	return m.searchBGMForSeasonDated(ctx, query, year, "", season)
+}
+
+// searchBGMForSeasonDated is searchBGMForSeason with a premiere reference used
+// to disambiguate sequel entries whose Bangumi titles do not declare a season.
+func (m *Manager) searchBGMForSeasonDated(ctx context.Context, query string, year int, airDate string, season int) (*BgmSubject, error) {
 	q := strings.TrimSpace(query)
 	if q == "" || len([]rune(q)) < 2 {
 		return nil, nil
@@ -317,7 +459,7 @@ func (m *Manager) searchBGMForSeason(ctx context.Context, query string, year, se
 		if err != nil {
 			return nil, err
 		}
-		if sub := m.bgmSubjectForSeason(ctx, b, q, year, season, results); sub != nil {
+		if sub := m.bgmSubjectForSeason(ctx, b, q, year, airDate, season, results); sub != nil {
 			m.logApproxBGM(q, sub)
 			return sub, nil
 		}
@@ -336,7 +478,7 @@ func (m *Manager) searchBGMForSeason(ctx context.Context, query string, year, se
 			if err != nil {
 				return nil, err
 			}
-			if sub := m.bgmSubjectForSeason(ctx, b, q, year, season, hits); sub != nil {
+			if sub := m.bgmSubjectForSeason(ctx, b, q, year, airDate, season, hits); sub != nil {
 				m.logApproxBGM(q, sub)
 				return sub, nil
 			}
@@ -345,8 +487,8 @@ func (m *Manager) searchBGMForSeason(ctx context.Context, query string, year, se
 	return nil, nil
 }
 
-func (m *Manager) bgmSubjectForSeason(ctx context.Context, b *BangumiClient, query string, year, season int, results []BgmSubject) *BgmSubject {
-	best := pickBGMSeason(query, year, season, results)
+func (m *Manager) bgmSubjectForSeason(ctx context.Context, b *BangumiClient, query string, year int, airDate string, season int, results []BgmSubject) *BgmSubject {
+	best := pickBGMSeasonDated(query, year, airDate, season, results)
 	if best < 0 {
 		return nil
 	}
@@ -369,6 +511,12 @@ func bgmIDFillAllowed(lib *models.Library) bool {
 // Name and keeps original_name in OriginalTitle; Bangumi indexes the original
 // title too, so the fallback recovers titles whose Chinese names differ.
 func (m *Manager) searchBGMBest(ctx context.Context, name, original string, year, season int) (*BgmSubject, error) {
+	return m.searchBGMBestDated(ctx, name, original, year, "", season)
+}
+
+// searchBGMBestDated is searchBGMBest with a premiere date reference used when
+// matching a season entry.
+func (m *Manager) searchBGMBestDated(ctx context.Context, name, original string, year int, airDate string, season int) (*BgmSubject, error) {
 	name, original = strings.TrimSpace(name), strings.TrimSpace(original)
 	var (
 		sub *BgmSubject
@@ -376,7 +524,7 @@ func (m *Manager) searchBGMBest(ctx context.Context, name, original string, year
 	)
 	if name != "" {
 		if season > 0 {
-			sub, err = m.searchBGMForSeason(ctx, name, year, season)
+			sub, err = m.searchBGMForSeasonDated(ctx, name, year, airDate, season)
 		} else {
 			sub, err = m.searchBGM(ctx, name, year)
 		}
@@ -386,7 +534,7 @@ func (m *Manager) searchBGMBest(ctx context.Context, name, original string, year
 	}
 	if original != "" && !strings.EqualFold(original, name) {
 		if season > 0 {
-			return m.searchBGMForSeason(ctx, original, year, season)
+			return m.searchBGMForSeasonDated(ctx, original, year, airDate, season)
 		}
 		return m.searchBGM(ctx, original, year)
 	}
@@ -442,7 +590,8 @@ func (m *Manager) ensureSeasonBGM(ctx context.Context, lib *models.Library, show
 	if !bgmIDFillAllowed(lib) || !m.bgm().Enabled() {
 		return
 	}
-	sub, err := m.searchBGMBest(ctx, show.Name, show.OriginalTitle, show.Year, season.Season)
+	airDate, refYear := m.seasonMatchReference(ctx, show, season)
+	sub, err := m.searchBGMBestDated(ctx, show.Name, show.OriginalTitle, refYear, airDate, season.Season)
 	if err != nil {
 		return
 	}
@@ -491,7 +640,9 @@ func logApproxSeason(show, season *models.Item, sub *BgmSubject) {
 //
 // Resolution order:
 //  1. If seasonHops > 0, walk Sequel relations to the target season subject.
-//  2. Look for the episode there by ep (falling back to sort).
+//  2. Look for the episode there by ep (falling back to sort), then across
+//     split-cour 续集 parts when the local season numbers both parts as one
+//     continuous run ("Part 1" / "Part 2" are separate Bangumi subjects).
 //  3. Otherwise try the original subject. For a single entry spanning several
 //     seasons, split its chapters where ep resets to 1 and use the matching
 //     segment, so season 2's episode 5 no longer lands on season 1's episode 5.
@@ -526,6 +677,15 @@ func (m *Manager) ResolveBangumiEpisode(ctx context.Context, subjectID, seasonHo
 		if id > 0 {
 			return current, id, nil
 		}
+		if partSubject, partEpisode, ok, err := m.partTarget(ctx, current, episode); err != nil {
+			return 0, 0, err
+		} else if ok && (partSubject != current || partEpisode != episode) {
+			if id, err := m.findEpisodeFresh(ctx, partSubject, partEpisode, 1); err != nil {
+				return 0, 0, err
+			} else if id > 0 {
+				return partSubject, id, nil
+			}
+		}
 		if current == subjectID && targetSeason == 1 {
 			return 0, 0, fmt.Errorf("%w: 条目 #%d 中找不到第 %d 集", ErrEpisodeNotFound, subjectID, episode)
 		}
@@ -539,6 +699,43 @@ func (m *Manager) ResolveBangumiEpisode(ctx context.Context, subjectID, seasonHo
 		return subjectID, id, nil
 	}
 	return 0, 0, fmt.Errorf("%w: 条目 #%d 中找不到第 %d 季第 %d 集", ErrEpisodeNotFound, subjectID, targetSeason, episode)
+}
+
+// partTarget maps a whole-season episode number onto the split-cour Part that
+// owns it. Bangumi often stores Part 1 / Part 2 as separate subjects joined by
+// 续集, while TMDB numbers one season continuously. It returns the subject and
+// the episode's 1-based number inside that part.
+func (m *Manager) partTarget(ctx context.Context, startSubject, episode int) (subjectID, localEpisode int, ok bool, err error) {
+	current := startSubject
+	remaining := episode
+	seen := map[int]bool{}
+	for part := 0; part < 8 && current > 0; part++ {
+		if seen[current] {
+			return 0, 0, false, nil
+		}
+		seen[current] = true
+		eps, err := m.BangumiEpisodes(ctx, current)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		count := len(eps)
+		if count <= 0 {
+			return 0, 0, false, nil
+		}
+		if remaining <= count {
+			return current, remaining, true, nil
+		}
+		next, nextOK, err := m.nextSequelSubject(ctx, current)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if !nextOK || next <= 0 {
+			return 0, 0, false, nil
+		}
+		remaining -= count
+		current = next
+	}
+	return 0, 0, false, nil
 }
 
 // findEpisodeFresh looks in the per-run cache first and, on a miss, refreshes

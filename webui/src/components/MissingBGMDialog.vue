@@ -11,6 +11,7 @@ const emit = defineEmits(['close'])
 const dialog = ref(null)
 const loading = ref(true)
 const error = ref('')
+const tab = ref('missing')
 const items = ref([])
 const keyword = ref('')
 const autoBusy = ref(false)
@@ -19,6 +20,7 @@ const autoResult = ref(null)
 const manual = ref({})
 const saving = ref({})
 let jobPoll = null
+let loadSeq = 0
 let previousFocus
 
 const autoRunning = computed(() => !!autoJob.value?.running)
@@ -33,19 +35,24 @@ const progressPercent = computed(() => {
 const progressText = computed(() => {
   const j = autoJob.value
   if (!j || (!j.running && !j.finished)) return ''
-  if (j.error) return '自动补全失败'
-  if (j.running) return j.total ? `自动补全中 ${j.done || 0} / ${j.total}` : '自动补全中…'
+  if (j.error) return '重新补全失败'
+  if (j.running) return j.total ? `重新补全中 ${j.done || 0} / ${j.total}` : '重新补全中…'
   const failed = j.failed ? `，${j.failed} 条未匹配` : ''
-  return `自动补全完成 ${j.filled || 0} / ${j.total || 0}${failed}`
+  return `重新补全完成 ${j.filled || 0} / ${j.total || 0}${failed}`
 })
 
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
   if (!k) return items.value
   return items.value.filter((it) => {
-    const hay = [it.name, it.original_title, it.show_name, String(it.year || '')].join(' ').toLowerCase()
+    const hay = [it.name, it.original_title, it.show_name, String(it.year || ''), String(it.bgm_id || '')].join(' ').toLowerCase()
     return hay.includes(k)
   })
+})
+
+const emptyMessage = computed(() => {
+  if (items.value.length) return '没有符合筛选条件的条目'
+  return tab.value === 'filled' ? '这个媒体库还没有已补全 BGM ID 的条目。' : '这个媒体库没有缺少 BGM ID 的条目。'
 })
 
 function typeLabel(it) {
@@ -71,23 +78,47 @@ function subLine(it) {
   return [it.year || '', it.original_title || ''].filter(Boolean).join(' · ')
 }
 
+function saveDisabled(it) {
+  if (saving.value[it.id]) return true
+  const raw = String(manual.value[it.id] || '').trim()
+  if (!raw) return true
+  return it.bgm_id > 0 && Number(raw) === it.bgm_id
+}
+
+function saveLabel(it) {
+  if (saving.value[it.id]) return '保存中…'
+  return it.bgm_id > 0 ? '修改' : '补全'
+}
+
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
-    const data = await api.get(`/api/libraries/${props.library.id}/bgm-missing`)
+    const query = tab.value === 'filled' ? '?status=filled' : ''
+    const data = await api.get(`/api/libraries/${props.library.id}/bgm-missing${query}`)
+    if (seq !== loadSeq) return
     const list = data?.items || []
     items.value = list
-    const next = { ...manual.value }
+    const next = {}
     for (const it of list) {
-      if (!(it.id in next)) next[it.id] = ''
+      next[it.id] = it.bgm_id > 0 ? String(it.bgm_id) : ''
     }
     manual.value = next
   } catch (e) {
-    error.value = e.message
+    if (seq === loadSeq) error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function switchTab(next) {
+  if (tab.value === next) return
+  tab.value = next
+  keyword.value = ''
+  autoResult.value = null
+  error.value = ''
+  load()
 }
 
 function stopJobPoll() {
@@ -142,11 +173,12 @@ async function syncJob() {
 
 async function autoFill() {
   if (autoBusy.value || autoRunning.value || loading.value || !items.value.length) return
+  const query = tab.value === 'filled' ? '?status=filled' : ''
   autoBusy.value = true
   error.value = ''
   autoResult.value = null
   try {
-    const j = await api.post(`/api/libraries/${props.library.id}/bgm-auto-fill`)
+    const j = await api.post(`/api/libraries/${props.library.id}/bgm-auto-fill${query}`)
     applyJob(j, { afterRun: true })
   } catch (e) {
     error.value = e.message
@@ -166,7 +198,6 @@ async function saveManual(it) {
   error.value = ''
   try {
     await api.post(`/api/items/${it.id}/bgm-id`, { bgm_id: id })
-    manual.value = { ...manual.value, [it.id]: '' }
     await load()
   } catch (e) {
     error.value = e.message
@@ -207,30 +238,41 @@ onBeforeUnmount(() => {
         <div>
           <div id="bgm-missing-title" class="card-title">
             <AppIcon name="list" :size="16" />
-            「{{ library.name }}」缺少 BGM ID 的条目
+            「{{ library.name }}」BGM ID
           </div>
           <p class="tiny">
-            这些条目还没有 Bangumi 条目 ID。可自动按已刮削的标题与年份匹配,也可以手动填写 bgm.tv 条目 ID。
+            默认显示缺少 BGM ID 的条目,可切换到已补全条目;支持按 TMDB 播出时间重新补全,也可以手动填写或修改 bgm.tv 条目 ID。
           </p>
         </div>
         <button class="icon-btn close" aria-label="关闭" @click="close"><AppIcon name="close" :size="16" /></button>
       </div>
 
+      <div class="segmented bgm-tabs" role="tablist" aria-label="BGM ID 状态">
+        <button
+          role="tab" :aria-selected="tab === 'missing'" :class="{ on: tab === 'missing' }"
+          @click="switchTab('missing')"
+        >缺少 BGM ID</button>
+        <button
+          role="tab" :aria-selected="tab === 'filled'" :class="{ on: tab === 'filled' }"
+          @click="switchTab('filled')"
+        >已补全 BGM ID</button>
+      </div>
+
       <div class="top-bar">
         <div class="search-box">
           <AppIcon name="search" :size="14" />
-          <input v-model="keyword" class="input" placeholder="按名称筛选…" />
+          <input v-model="keyword" class="input" placeholder="按名称或 BGM ID 筛选…" />
           <button v-if="keyword" class="clear" aria-label="清空" @click="keyword = ''"><AppIcon name="close" :size="12" /></button>
         </div>
         <button class="btn primary" :disabled="autoButtonBusy || loading || !items.length" @click="autoFill">
           <AppIcon name="sparkles" :size="14" />
-          {{ autoButtonBusy ? '自动补全中…' : '自动补全' }}
+          {{ autoButtonBusy ? '重新补全中…' : '重新补全' }}
         </button>
       </div>
 
       <div v-if="autoResult" class="flash ok" role="status">
         <AppIcon name="check" :size="14" />
-        <span>自动补全完成:成功 {{ autoResult.filled }} / {{ autoResult.total }} 条<span v-if="autoResult.failed">,{{ autoResult.failed }} 条未匹配</span></span>
+        <span>重新补全完成:成功 {{ autoResult.filled }} / {{ autoResult.total }} 条<span v-if="autoResult.failed">,{{ autoResult.failed }} 条未匹配</span></span>
       </div>
       <div v-if="error" class="flash err"><AppIcon name="alert" :size="14" /> {{ error }}</div>
 
@@ -263,8 +305,8 @@ onBeforeUnmount(() => {
                 :disabled="saving[it.id]"
                 @keyup.enter="saveManual(it)"
               />
-              <button class="btn sm primary" :disabled="saving[it.id] || !String(manual[it.id] || '').trim()" @click="saveManual(it)">
-                <AppIcon name="check" :size="13" /> {{ saving[it.id] ? '保存中…' : '补全' }}
+              <button class="btn sm primary" :disabled="saveDisabled(it)" @click="saveManual(it)">
+                <AppIcon name="check" :size="13" /> {{ saveLabel(it) }}
               </button>
             </div>
           </li>
@@ -273,7 +315,7 @@ onBeforeUnmount(() => {
 
       <div v-else class="empty">
         <AppIcon name="check" :size="22" />
-        <p>{{ items.length ? '没有符合筛选条件的条目' : '这个媒体库的条目都已有 BGM ID。' }}</p>
+        <p>{{ emptyMessage }}</p>
       </div>
 
       <div class="btn-row actions">
@@ -290,6 +332,7 @@ onBeforeUnmount(() => {
 .icon-btn { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; color: var(--text-4); }
 .icon-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text-1); }
 .card-title { display: flex; align-items: center; gap: 8px; }
+.bgm-tabs { align-self: flex-start; margin-bottom: var(--sp-3); }
 
 .top-bar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-3); }
 .search-box { flex: 1; min-width: 200px; }

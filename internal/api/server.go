@@ -45,9 +45,6 @@ type Server struct {
 	registerLimiter *attemptLimiter
 	mailLimiter     *attemptLimiter
 
-	// SubtitleAudits holds the per-library "which BDRip episodes have no
-	// subtitles" audits and their last results. See subaudit.go.
-	SubtitleAudits *subtitleAuditRegistry
 	// BangumiSync holds each viewer's own Bangumi credential and the durable
 	// watch-progress outbox. See bangumi_handlers.go.
 	BangumiSync *bangumi.Service
@@ -68,9 +65,8 @@ func New(store *db.Store, cfg *config.Config, scanner *scan.Scanner, meta *metad
 	return &Server{
 		Store: store, Cfg: cfg, Scanner: scanner, Metadata: meta, Engine: engine,
 		WebFS: webFS, DevWeb: cfg.DevWebDir, Version: version,
-		SubtitleAudits: newSubtitleAuditRegistry(),
-		BangumiSync:    bangumi.NewService(store, meta, cfg),
-		imports:        map[string]*importJob{},
+		BangumiSync: bangumi.NewService(store, meta, cfg),
+		imports:     map[string]*importJob{},
 		// Ten wrong passwords per address per five minutes is far more than a
 		// person needs and far too slow to guess with; five signups per hour
 		// keeps a shared address (a family, a dorm) working while stopping a
@@ -323,11 +319,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/libraries/{id}/bgm-auto-fill", s.requireAdmin(s.handleLibraryAutoFillBGM))
 	mux.HandleFunc("GET /api/libraries/{id}/bgm-auto-fill", s.requireAdmin(s.handleLibraryAutoFillStatus))
 	mux.HandleFunc("POST /api/items/{id}/bgm-id", s.requireAdmin(s.handleItemBindBGM))
-
-	// subtitle audit (which BDRip episodes have no subtitles at all)
-	mux.HandleFunc("POST /api/libraries/{id}/subtitle-audit", s.requireAdmin(s.handleSubtitleAuditStart))
-	mux.HandleFunc("POST /api/libraries/{id}/subtitle-audit/stop", s.requireAdmin(s.handleSubtitleAuditStop))
-	mux.HandleFunc("GET /api/subtitle-audit", s.requireAdmin(s.handleSubtitleAuditStatus))
 
 	// items
 	mux.HandleFunc("GET /api/home", s.requireAuth(s.handleHome))

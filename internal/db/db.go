@@ -1499,8 +1499,18 @@ func (s *Store) ItemsByLibrary(libraryID int64, typ string, search string, sort 
 // Seasons are included from season 2 on (season 1 inherits the show's subject),
 // and the ordering puts shows first so a season's parent is resolved before it.
 func (s *Store) MissingBGMItems(libraryID int64) ([]models.Item, error) {
+	return s.bgmItems(libraryID, "bgm_id=0")
+}
+
+// FilledBGMItems lists the titles that already carry a Bangumi subject id, in
+// the same scope and order as MissingBGMItems.
+func (s *Store) FilledBGMItems(libraryID int64) ([]models.Item, error) {
+	return s.bgmItems(libraryID, "bgm_id>0")
+}
+
+func (s *Store) bgmItems(libraryID int64, bgmCond string) ([]models.Item, error) {
 	items, err := s.queryItems(`SELECT `+itemCols+` FROM items
-		WHERE library_id=? AND bgm_id=0
+		WHERE library_id=? AND `+bgmCond+`
 		  AND (type IN ('movie','show') OR (type='season' AND season > 1))
 		ORDER BY CASE type WHEN 'show' THEN 0 WHEN 'movie' THEN 1 ELSE 2 END,
 			name COLLATE NOCASE, season, id`, libraryID)

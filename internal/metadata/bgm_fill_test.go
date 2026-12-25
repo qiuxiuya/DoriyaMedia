@@ -223,3 +223,90 @@ func TestFillBGMIDSwitchAndOriginalTitleFallback(t *testing.T) {
 		t.Fatalf("after fill: bgm_id=%d name=%q, want 501 / 本地译名", got.BGMID, got.Name)
 	}
 }
+
+func TestFilledBGMItemsRefillAndOverwriteBind(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(filepath.Join(dir, "filled.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/search/subjects":
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Keyword string `json:"keyword"`
+			}
+			_ = json.Unmarshal(body, &req)
+			data := []map[string]any{}
+			if strings.Contains(req.Keyword, "CLANNAD") {
+				data = append(data, map[string]any{
+					"id": 876, "type": 2, "name": "CLANNAD 第二季", "name_cn": "CLANNAD 第二季",
+					"date": "2008-10-02", "platform": "TV",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "total": len(data)})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/subjects/"):
+			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/v0/subjects/"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": id, "type": 2, "name": "subject", "name_cn": "subject",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	src := &models.Source{Name: "local", Type: "local", Config: `{"root":"/tmp"}`}
+	if err := store.CreateSource(src); err != nil {
+		t.Fatal(err)
+	}
+	lib := &models.Library{Name: "Anime", Type: "series", SourceID: src.ID, Path: "/", Providers: `["tmdb"]`}
+	if err := store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	show := &models.Item{LibraryID: lib.ID, Type: "show", Name: "CLANNAD", Year: 2007}
+	if err := store.InsertItem(show); err != nil {
+		t.Fatal(err)
+	}
+	season := &models.Item{LibraryID: lib.ID, Type: "season", Name: "第 2 季", ParentID: &show.ID, Season: 2, BGMID: 700}
+	if err := store.InsertItem(season); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewManager(store, testBGMConfig(srv.URL))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	filled, err := m.FilledBGMItems(lib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filled) != 1 || filled[0].BGMID != 700 || filled[0].ShowName != "CLANNAD" {
+		t.Fatalf("filled list = %+v", filled)
+	}
+
+	res, err := m.RefillBGMIDsWithProgress(ctx, lib, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Total != 1 || res.Filled != 1 || res.Failed != 0 {
+		t.Fatalf("refill result = %+v, want 1/1/0", res)
+	}
+	got, _ := store.ItemByID(season.ID)
+	if got.BGMID != 876 {
+		t.Fatalf("after refill bgm_id = %d, want 876", got.BGMID)
+	}
+
+	// A filled mapping is editable again: manual bind overwrites the id.
+	if _, err := m.BindBGMID(ctx, season.ID, 987); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = store.ItemByID(season.ID)
+	if got.BGMID != 987 {
+		t.Fatalf("after manual overwrite bgm_id = %d, want 987", got.BGMID)
+	}
+}

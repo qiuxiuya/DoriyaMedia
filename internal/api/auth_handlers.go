@@ -353,6 +353,16 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request, user *m
 			}
 			s.Cfg.BGM.RateBurst = burst
 		}
+		if req.BGM.RequestGapMS != nil && *req.BGM.RequestGapMS > 0 {
+			gap := *req.BGM.RequestGapMS
+			if gap < 50 {
+				gap = 50
+			}
+			if gap > 5000 {
+				gap = 5000
+			}
+			s.Cfg.BGM.RequestGapMS = gap
+		}
 		if req.BGM.AnimeAutoComplete != nil {
 			s.Cfg.BGM.AnimeAutoComplete = *req.BGM.AnimeAutoComplete
 		}
@@ -513,9 +523,11 @@ type configBGM = struct {
 	APIBase  string  `json:"api_base"`
 	UseProxy *bool   `json:"use_proxy"`
 	Proxy    *string `json:"proxy"`
-	// RateLimit / RateBurst share one process-wide Bangumi request budget.
-	RateLimit *float64 `json:"rate_limit"`
-	RateBurst *int     `json:"rate_burst"`
+	// RateLimit / RateBurst share one process-wide Bangumi request budget;
+	// RequestGapMS is the minimum spacing between consecutive requests.
+	RateLimit    *float64 `json:"rate_limit"`
+	RateBurst    *int     `json:"rate_burst"`
+	RequestGapMS *int     `json:"request_gap_ms"`
 	// AnimeAutoComplete archives a series as 看过 once all main episodes are
 	// watched; MovieAutoComplete archives a completed film as 看过.
 	AnimeAutoComplete *bool `json:"anime_auto_complete"`

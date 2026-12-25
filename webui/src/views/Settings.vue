@@ -521,7 +521,6 @@ function providersOf(lib) {
 
 onMounted(async () => {
   await loadAll()
-  await loadAudits()
   // The account state is the first thing that explains a bad picture, so it is
   // read for every bilibili source as soon as the page opens — not only when an
   // administrator opens the edit form.
@@ -530,8 +529,6 @@ onMounted(async () => {
   }
   pollTimer = setInterval(async () => {
     try { scanStates.value = (await api.get('/api/scan/status')) || [] } catch {}
-    // 体检是长时间后台任务(要逐个探测网盘文件),轮询比扫描稍慢即可。
-    if (audits.value.some((a) => a.state.running)) await loadAudits()
   }, 2000)
 })
 onBeforeUnmount(() => clearInterval(pollTimer))
@@ -785,64 +782,6 @@ async function scanLibrary(id, target) {
   } finally {
     scanPending.value[id] = false
   }
-}
-
-// ---------- 字幕体检 ----------
-// BDRip 才有意义:WebRip 的片子通常把字幕烧进画面了,没有文件也没有轨道可查,
-// 报成"缺字幕"多半是错的。所以这一页只看 bdrip。
-const audits = ref([])
-const auditOpen = ref({}) // libraryID -> 结果面板是否展开
-
-function auditFor(id) { return audits.value.find((a) => a.state.library_id === id) }
-
-async function loadAudits() {
-  try {
-    audits.value = (await api.get('/api/subtitle-audit')).audits || []
-  } catch {}
-}
-
-async function startAudit(id) {
-  try {
-    await api.post(`/api/libraries/${id}/subtitle-audit`)
-    auditOpen.value[id] = true
-    await loadAudits()
-    toast.info('开始体检:先列出缺少外挂字幕的剧集,再后台逐个确认内嵌字幕')
-  } catch (e) { toast.err(e.message) }
-}
-
-async function stopAudit(id) {
-  try {
-    await api.post(`/api/libraries/${id}/subtitle-audit/stop`)
-    await loadAudits()
-    toast.info('已停止,当前结果保留')
-  } catch (e) { toast.err(e.message) }
-}
-
-// 结果按剧集聚合:一眼看出是哪几部番需要补字幕。
-function auditGroups(items) {
-  const byShow = new Map()
-  for (const it of items) {
-    const key = it.show_id || it.season_id || it.item_id
-    if (!byShow.has(key)) {
-      byShow.set(key, { key, show: it.show || '未知剧集', showId: it.show_id, seasons: new Map() })
-    }
-    const g = byShow.get(key)
-    const sk = it.season_id || 0
-    if (!g.seasons.has(sk)) g.seasons.set(sk, { seasonId: it.season_id, season: it.season, episodes: [] })
-    g.seasons.get(sk).episodes.push(it)
-  }
-  const out = [...byShow.values()]
-  for (const g of out) {
-    g.seasons = [...g.seasons.values()].sort((a, b) => a.season - b.season)
-    for (const s of g.seasons) s.episodes.sort((a, b) => a.episode - b.episode || a.path.localeCompare(b.path))
-    g.count = g.seasons.reduce((n, s) => n + s.episodes.length, 0)
-    g.checking = g.seasons.reduce((n, s) => n + s.episodes.filter((e) => e.checking).length, 0)
-  }
-  return out.sort((a, b) => b.count - a.count || a.show.localeCompare(b.show))
-}
-function auditEpisodeLabel(e) {
-  if (!e.episode) return '特别篇'
-  return `第 ${e.episode} 集`
 }
 
 async function delLibrary(id) {
@@ -1412,9 +1351,6 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                       <input type="checkbox" v-model="editForm.fill_bgm_id" />
                       扫描时自动补全缺失的 BGM ID
                     </label>
-                    <button class="btn sm" @click="openMissingBGM(lib)">
-                      <AppIcon name="list" :size="14" /> 缺失 BGM ID
-                    </button>
                   </div>
                   <span class="hint">补全只写入 Bangumi 条目 ID,不覆盖 TMDB/本地 nfo 已刮削的标题与海报;手动补全始终可用。</span>
                 </div>
@@ -1512,19 +1448,8 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                       <AppIcon name="alert" :size="14" /> 错误
                       <template v-if="issueCounts[lib.id] > 0"> {{ issueCounts[lib.id] }}</template>
                     </button>
-                    <button
-                      v-if="auditFor(lib.id)?.state.running"
-                      class="btn sm" @click="stopAudit(lib.id)"
-                      title="停止字幕体检,已查到的结果保留"
-                    >
-                      <AppIcon name="close" :size="14" /> 停止体检
-                    </button>
-                    <button
-                      v-else
-                      class="btn sm" @click="startAudit(lib.id)"
-                      title="只查 bdrip:WebRip 的字幕通常烧在画面里,查不出来也说明不了什么"
-                    >
-                      <AppIcon name="subtitles" :size="14" /> 查缺字幕
+                    <button class="btn sm" @click="openMissingBGM(lib)">
+                      <AppIcon name="list" :size="14" /> BGM ID
                     </button>
                     <button class="btn sm" @click="startEdit(lib)"><AppIcon name="settings" :size="14" /> 编辑</button>
                     <button class="btn sm danger" @click="delLibrary(lib.id)"><AppIcon name="trash" :size="14" /></button>
@@ -1547,79 +1472,6 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                   扫描失败:{{ stFor(lib.id).error || stFor(lib.id).first_error || '未知错误' }}
                 </div>
 
-                <!-- 字幕体检 -->
-                <template v-if="auditFor(lib.id) && auditFor(lib.id).state.phase !== 'idle'">
-                  <LiveProgress
-                    v-if="auditFor(lib.id).state.running"
-                    :state="auditFor(lib.id).state"
-                    @stop="stopAudit(lib.id)"
-                  />
-                  <div v-else-if="auditFor(lib.id).state.phase === 'error'" class="scan-err">
-                    <AppIcon name="alert" :size="14" /> 字幕体检失败:{{ auditFor(lib.id).state.error }}
-                  </div>
-
-                  <div class="audit-sum">
-                    <div class="audit-sum-head">
-                      <span class="card-title" style="margin:0"><AppIcon name="subtitles" :size="15" /> 字幕体检(bdrip)</span>
-                      <button class="btn sm" @click="auditOpen[lib.id] = !auditOpen[lib.id]">
-                        {{ auditOpen[lib.id] ? '收起' : '展开' }}结果
-                      </button>
-                    </div>
-                    <div class="audit-tiles">
-                      <span class="tiny"><b class="num">{{ auditFor(lib.id).state.total }}</b> 个 bdrip 文件</span>
-                      <span class="tiny"><b class="num">{{ auditFor(lib.id).state.with_subs }}</b> 有外挂字幕</span>
-                      <span class="tiny"><b class="num">{{ auditFor(lib.id).state.embedded }}</b> 有内嵌字幕</span>
-                      <span class="tiny"><b class="num warn">{{ auditFor(lib.id).state.missing }}</b> 缺字幕</span>
-                      <span v-if="auditFor(lib.id).state.skipped" class="tiny dim">跳过 {{ auditFor(lib.id).state.skipped }} 个非 bdrip</span>
-                      <span v-if="auditFor(lib.id).state.unverified" class="tiny dim" :title="`${auditFor(lib.id).state.list_errors} 个目录读取失败(源上已不存在或无权限)`">
-                        {{ auditFor(lib.id).state.unverified }} 个无法判断
-                      </span>
-                      <span class="tiny dim">{{ fmtClock(auditFor(lib.id).state.finished_at || auditFor(lib.id).state.started_at) }}</span>
-                    </div>
-
-                    <div v-if="auditOpen[lib.id]" class="audit-body">
-                      <EmptyState
-                        v-if="!auditFor(lib.id).items.length"
-                        icon="check" title="没有缺字幕的剧集"
-                        :text="auditFor(lib.id).state.running ? '外挂字幕已经查完,正在后台确认内嵌字幕。' : '这个库里每个 bdrip 文件都能找到字幕。'"
-                      />
-                      <div v-else class="audit-groups">
-                        <div v-for="g in auditGroups(auditFor(lib.id).items)" :key="g.key" class="audit-group">
-                          <div class="audit-group-head">
-                            <router-link v-if="g.showId" :to="`/item/${g.showId}`" class="audit-show">{{ g.show }}</router-link>
-                            <span v-else class="audit-show">{{ g.show }}</span>
-                            <span class="badge warn">{{ g.count }} 集</span>
-                            <span v-if="g.checking" class="tiny dim">· {{ g.checking }} 集待确认</span>
-                          </div>
-                          <div v-for="s in g.seasons" :key="s.seasonId" class="audit-season">
-                            <div class="audit-season-head tiny">
-                              <router-link v-if="s.seasonId" :to="`/season/${s.seasonId}`">第 {{ s.season }} 季</router-link>
-                              <span v-else>第 {{ s.season }} 季</span>
-                            </div>
-                            <div class="audit-eps">
-                              <router-link
-                                v-for="e in s.episodes" :key="e.file_id"
-                                class="audit-ep" :class="{ pending: e.checking, failed: e.error }"
-                                :to="e.season_id ? `/season/${e.season_id}` : `/item/${e.item_id}`"
-                                :title="e.path + (e.error ? '\n探测失败:' + e.error : '')"
-                              >
-                                {{ auditEpisodeLabel(e) }}
-                                <span v-if="e.checking" class="dot-pending">?</span>
-                                <span v-else-if="e.error" class="dot-failed">!</span>
-                              </router-link>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                      <div class="tiny dim audit-note">
-                        <b>?</b> 表示还在确认,<b>!</b> 表示探测失败。只查 bdrip(WebRip 字幕多半已烧录,查了不准)。
-                        <template v-if="auditFor(lib.id).state.unverified">
-                          另有 {{ auditFor(lib.id).state.unverified }} 个文件所在目录读不出来,未计入统计。
-                        </template>
-                      </div>
-                    </div>
-                  </div>
-                </template>
               </template>
             </div>
           </div>
@@ -1753,7 +1605,7 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
             <div class="form-grid">
               <div class="field wide">
                 <label>访问令牌(可选)</label>
-                <input v-model="cfg.bgm.token" placeholder="留空即可,公开接口够用;填了可提高限流上限" />
+                <input v-model="cfg.bgm.token" placeholder="留空即可,公开接口够用;令牌用于鉴权与追番同步" />
                 <span class="hint">番剧中文元数据最全的来源,需在媒体库里勾选 <b>Bangumi</b> 才启用。</span>
               </div>
               <div class="field">
@@ -1763,12 +1615,17 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
               <div class="field">
                 <label>全局限速(请求/秒)</label>
                 <input v-model.number="cfg.bgm.rate_limit" type="number" min="0.1" max="10" step="0.1" />
-                <span class="hint">刮削、追番同步与封面共用这一额度,默认 1。</span>
+                <span class="hint">刮削、追番同步与封面共用这一额度,默认 1;云端约 300 次/分钟(约 5 次/秒),建议按需设为 2~3。</span>
               </div>
               <div class="field">
                 <label>限速突发数</label>
                 <input v-model.number="cfg.bgm.rate_burst" type="number" min="1" max="20" step="1" />
                 <span class="hint">令牌桶容量,默认 3。</span>
+              </div>
+              <div class="field">
+                <label>请求最小间隔(毫秒)</label>
+                <input v-model.number="cfg.bgm.request_gap_ms" type="number" min="50" max="5000" step="10" />
+                <span class="hint">两次 Bangumi 请求的最小间隔,默认 350;调低才会放开更高速度,云上限约 300 次/分钟。</span>
               </div>
               <div class="field wide">
                 <label>网络代理</label>
@@ -2640,41 +2497,6 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
 .scan-done svg { color: var(--ok); }
 .scan-warn { color: var(--warn); }
 .scan-err { margin-top: 10px; display: flex; align-items: center; gap: 7px; color: var(--danger); font-weight: 600; font-size: var(--fs-13); }
-
-/* 字幕体检:摘要一行 + 按剧集聚合的缺字幕名单 */
-.audit-sum { margin-top: 14px; border-top: 1px solid var(--line-1); padding-top: 12px; }
-.audit-sum-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.audit-tiles { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 9px; color: var(--text-3); }
-.audit-tiles .num { color: var(--text-1); font-variant-numeric: tabular-nums; }
-.audit-tiles .num.warn { color: var(--warn); }
-.audit-tiles .dim, .audit-note { color: var(--text-4); }
-.audit-body { margin-top: 14px; }
-.audit-groups { display: flex; flex-direction: column; gap: 14px; }
-.audit-group {
-  border: 1px solid var(--line-1); border-radius: var(--r-m);
-  padding: 11px 13px; background: var(--bg-2);
-}
-.audit-group-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.audit-show { font-weight: 650; font-size: var(--fs-14); color: var(--text-1); }
-a.audit-show:hover { color: var(--brand); }
-.badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
-.audit-season { margin-top: 9px; }
-.audit-season-head { color: var(--text-4); margin-bottom: 5px; }
-.audit-season-head a:hover { color: var(--brand); }
-.audit-eps { display: flex; gap: 6px; flex-wrap: wrap; }
-.audit-ep {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 9px; border-radius: var(--r-pill);
-  border: 1px solid var(--line-1); background: var(--bg-3);
-  font-size: var(--fs-12); color: var(--text-2); white-space: nowrap;
-}
-.audit-ep:hover { border-color: var(--brand); color: var(--text-1); }
-/* 还没确认完的(正在探测内嵌字幕轨)—— 可能随时从名单里消失 */
-.audit-ep.pending { border-style: dashed; color: var(--text-4); }
-.audit-ep.failed { border-color: rgba(255, 107, 107, 0.45); color: var(--danger); }
-.audit-ep .dot-pending, .audit-ep .dot-failed { font-weight: 700; }
-.audit-note { margin-top: 13px; line-height: 1.7; }
-.audit-note b { color: var(--text-3); }
 
 .type-picker { display: flex; gap: 8px; flex-wrap: wrap; }
 .bgm-fill-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
