@@ -921,12 +921,18 @@ func planShow(childCount map[string]int, libPath, dir, filePath string, parsedSe
 	case subLabel != "" && childNum > 0:
 		return showDir, childNum, subLabel
 	case subLabel != "" && parsedSeason > 0:
+		if special, ok := SpecialSeasonLabel(parsedSeason); ok {
+			return showDir, 0, subLabel + " · " + special
+		}
 		return showDir, 0, fmt.Sprintf("%s · 第 %d 季", subLabel, parsedSeason)
 	case subLabel != "" && ok:
 		return showDir, 0, subLabel + " · " + lbl
 	case subLabel != "":
 		return showDir, 0, subLabel
 	case parsedSeason > 0:
+		if special, ok := SpecialSeasonLabel(parsedSeason); ok {
+			return showDir, parsedSeason, special
+		}
 		return showDir, parsedSeason, fmt.Sprintf("第 %d 季", parsedSeason)
 	case ok:
 		return showDir, num, lbl
@@ -1852,7 +1858,9 @@ var reJunkDir = regexp.MustCompile(`(?i)^(cds?|scans?|extras?|featurettes?|menus
 // reNumericSeasonLabel matches a plain "第 N 季" label: such a season is
 // number-keyed and may be renamed in place, while a sub-series season
 // (化物语 / 岛根启明结社篇) is keyed by its name and gets moved instead.
-var reNumericSeasonLabel = regexp.MustCompile(`^第 \d+ 季$`)
+// "第 0 季" is deliberately not one: it is what an older scan stored for a
+// "S00" folder, and a rescan has to be allowed to rename that row.
+var reNumericSeasonLabel = regexp.MustCompile(`^第 [1-9]\d* 季$`)
 
 func isNumericSeasonLabel(name string) bool {
 	return reNumericSeasonLabel.MatchString(strings.TrimSpace(name))

@@ -1497,7 +1497,9 @@ func (s *Store) ItemsByLibrary(libraryID int64, typ string, search string, sort 
 
 // MissingBGMItems lists a library's titles that have no Bangumi subject id.
 // Seasons are included from season 2 on (season 1 inherits the show's subject),
-// and the ordering puts shows first so a season's parent is resolved before it.
+// and only regular seasons: 91+ are scanner-synthesised special collections
+// (OAD/OVA/剧场版/特别篇) that have no Bangumi season subject to fill.
+// The ordering puts shows first so a season's parent is resolved before it.
 func (s *Store) MissingBGMItems(libraryID int64) ([]models.Item, error) {
 	return s.bgmItems(libraryID, "bgm_id=0")
 }
@@ -1511,7 +1513,7 @@ func (s *Store) FilledBGMItems(libraryID int64) ([]models.Item, error) {
 func (s *Store) bgmItems(libraryID int64, bgmCond string) ([]models.Item, error) {
 	items, err := s.queryItems(`SELECT `+itemCols+` FROM items
 		WHERE library_id=? AND `+bgmCond+`
-		  AND (type IN ('movie','show') OR (type='season' AND season > 1))
+		  AND (type IN ('movie','show') OR (type='season' AND season > 1 AND season <= 90))
 		ORDER BY CASE type WHEN 'show' THEN 0 WHEN 'movie' THEN 1 ELSE 2 END,
 			name COLLATE NOCASE, season, id`, libraryID)
 	if err != nil {

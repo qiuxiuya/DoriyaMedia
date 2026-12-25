@@ -652,6 +652,10 @@ func isNameWord(f string) bool {
 func applySE(p *Parsed, m []string) {
 	s, _ := strconv.Atoi(m[1])
 	e, _ := strconv.Atoi(m[2])
+	if s <= 0 {
+		// "S00E01" is the specials collection, not a zeroth regular season.
+		s = specialSeasonBase["sp"]
+	}
 	p.Season = s
 	p.Episode = e
 	p.IsEpisode = true
@@ -943,15 +947,17 @@ func ParseShowDirName(name string) (title string, season int, seasonName string,
 			continue
 		}
 		if !found {
+			// A special collection ("[OVA]", "[剧场版]", "[SP]", "[S00]") is its
+			// own slot. It has to run before the plain season marker, which would
+			// otherwise read the "0" of "[S00]" as a zeroth season.
+			if disp, num, ok := SpecialSeasonDir(val); ok {
+				season, seasonName, found = num, disp, true
+				continue
+			}
 			if m := reShowDirSeason.FindStringSubmatch(val); m != nil {
 				if v, err := strconv.Atoi(m[1]); err == nil {
 					season, found = v, true
 				}
-				continue
-			}
-			// A special collection ("[OVA]", "[剧场版]", "[SP]") is its own slot.
-			if disp, num, ok := SpecialSeasonDir(val); ok {
-				season, seasonName, found = num, disp, true
 				continue
 			}
 			// Nothing in front of the marker can name the season.
@@ -1006,6 +1012,8 @@ func seasonMarkerDir(name string) (int, bool) {
 }
 
 // ParseSeasonDir detects "Season 01" / "S01" / "第一季" / "第 2 季" folder names.
+// A zero season ("S00" / "Season 0") is deliberately refused: that is the
+// specials collection and SpecialSeasonDir owns it.
 func ParseSeasonDir(name string) (int, bool) {
 	m := reSeasonOnly.FindStringSubmatch(strings.TrimSpace(name))
 	if m == nil {
@@ -1016,9 +1024,15 @@ func ParseSeasonDir(name string) (int, bool) {
 			continue
 		}
 		if n, err := strconv.Atoi(g); err == nil {
+			if n <= 0 {
+				return 0, false
+			}
 			return n, true
 		}
 		if n, ok := cnNumeral(g); ok {
+			if n <= 0 {
+				return 0, false
+			}
 			return n, true
 		}
 	}
@@ -1061,6 +1075,12 @@ func cnNumeral(s string) (int, bool) {
 // come from their parent, never from the folder itself.
 var reSpecialSeason = regexp.MustCompile(`(?i)^(oad|ova|sps?|specials?|movie|剧场版|劇場版|特别篇|特別篇|特典|番外篇?|总集篇|總集篇|recap)([\s\._\-]?\d{1,2})?$`)
 
+// reSpecialZeroSeason matches the "season 0" spelling that Plex/Jellyfin use for
+// a show's specials: "S00", "Season 0", "Season 00". The single-zero "S0" is
+// left to ParseShowDirName, where "[S0]" is this project's theatrical-film
+// marker, so only the two-zero form is taken here.
+var reSpecialZeroSeason = regexp.MustCompile(`(?i)^(?:season|series)[\._ ]?0{1,2}$|^s0{2}$`)
+
 // specialSeasonBase keeps every special collection of one show in its own
 // season slot (regular seasons are 1..90), so "OAD" and "剧场版" become two
 // separate cards instead of colliding into one.
@@ -1074,6 +1094,9 @@ var specialSeasonBase = map[string]int{
 // returns its display name plus the synthetic season number to store.
 func SpecialSeasonDir(name string) (string, int, bool) {
 	n := strings.TrimSpace(name)
+	if reSpecialZeroSeason.MatchString(n) {
+		return "特别篇", specialSeasonBase["sp"], true
+	}
 	m := reSpecialSeason.FindStringSubmatch(n)
 	if m == nil {
 		return "", 0, false
@@ -1104,6 +1127,19 @@ func SpecialSeasonDir(name string) (string, int, bool) {
 		}
 	}
 	return display, base, true
+}
+
+// specialSeasonLabels gives the display name a synthetic special-collection
+// number carries. It is the inverse of specialSeasonBase for the file-name
+// path, which only has a number ("S00E01" → 94) and not the folder wording.
+var specialSeasonLabels = map[int]string{
+	91: "OAD", 92: "OVA", 93: "剧场版", 94: "特别篇", 95: "特典", 96: "番外篇", 97: "总集篇",
+}
+
+// SpecialSeasonLabel reports the display name for a synthetic season number.
+func SpecialSeasonLabel(num int) (string, bool) {
+	lbl, ok := specialSeasonLabels[num]
+	return lbl, ok
 }
 
 // extractYear finds the last standalone year in the string, returns cleaned title + year.
