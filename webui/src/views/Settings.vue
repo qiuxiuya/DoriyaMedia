@@ -7,6 +7,7 @@ import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ExcludeKeywords from '../components/ExcludeKeywords.vue'
 import LiveProgress from '../components/LiveProgress.vue'
+import MissingBGMDialog from '../components/MissingBGMDialog.vue'
 import PathScanDialog from '../components/PathScanDialog.vue'
 import ScanIssuesDialog from '../components/ScanIssuesDialog.vue'
 import { buildPathScanRequest } from '../libraryScan.js'
@@ -182,6 +183,7 @@ const libForm = ref({
   // and a 番剧 library is often a cloud source plus a folder on this machine.
   sources: [{ source_id: '', path: '/' }],
   providers: ['nfo', 'bgm', 'tmdb'],
+  fill_bgm_id: false,
   // What this library refuses to import: file-name keywords, and folder names
   // skipped whole. A new library follows the global lists until someone gives it
   // its own.
@@ -269,6 +271,7 @@ function startEdit(lib) {
     : [{ source_id: lib.source_id, path: lib.path }]
   editForm.value = {
     name: lib.name, type: lib.type, sources: places, providers: provs,
+    fill_bgm_id: !!lib.fill_bgm_id,
     excludeMode: lib.exclude_mode === 'custom' ? 'custom' : 'inherit',
     excludes: parseKeywords(lib.excludes),
     folderExcludeMode: lib.exclude_folder_mode === 'custom' ? 'custom' : 'inherit',
@@ -352,6 +355,7 @@ async function saveEdit(id) {
       sources: picked,
       poster_mode: f.poster_mode === 'static' ? 'static' : 'auto',
       providers: JSON.stringify(f.providers.length ? f.providers : ['nfo', 'bgm', 'tmdb']),
+      fill_bgm_id: !!f.fill_bgm_id,
       exclude_mode: f.excludeMode === 'custom' ? 'custom' : 'inherit',
       excludes: JSON.stringify(f.excludes || []),
       exclude_folder_mode: f.folderExcludeMode === 'custom' ? 'custom' : 'inherit',
@@ -701,6 +705,7 @@ async function addLibrary() {
       source_id: picked[0].source_id, path: picked[0].path,
       sources: picked,
       providers: JSON.stringify(f.providers.length ? f.providers : ['nfo', 'bgm', 'tmdb']),
+      fill_bgm_id: !!f.fill_bgm_id,
       exclude_mode: f.excludeMode === 'custom' ? 'custom' : 'inherit',
       excludes: JSON.stringify(f.excludes || []),
       exclude_folder_mode: f.folderExcludeMode === 'custom' ? 'custom' : 'inherit',
@@ -710,6 +715,7 @@ async function addLibrary() {
       name: '', type: 'movie',
       sources: [{ source_id: f.sources[0]?.source_id || '', path: '/' }],
       providers: ['nfo', 'bgm', 'tmdb'],
+      fill_bgm_id: false,
       excludeMode: 'inherit',
       excludes: [],
       folderExcludeMode: 'inherit',
@@ -720,6 +726,9 @@ async function addLibrary() {
     toast.ok('媒体库已创建,记得点扫描')
   } catch (e) { toast.err(e.message) }
 }
+
+const missingBGMLibrary = ref(null)
+function openMissingBGM(lib) { missingBGMLibrary.value = lib }
 
 const pathScanLibrary = ref(null)
 const scanPending = ref({})
@@ -1324,6 +1333,13 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                       >{{ providerLabels[p] }}</button>
                     </div>
                   </div>
+                  <div v-if="!libForm.providers.includes('bgm')" class="field">
+                    <label class="check-line">
+                      <input type="checkbox" v-model="libForm.fill_bgm_id" />
+                      扫描时自动补全缺失的 BGM ID
+                    </label>
+                    <span class="hint">只用已刮削的标题与年份匹配 Bangumi 条目,只写入条目 ID,不覆盖媒体库的标题与海报。</span>
+                  </div>
                   <div class="field">
                     <label>扫描排除(文件名)</label>
                     <ExcludeKeywords
@@ -1388,6 +1404,19 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                       {{ providerLabels[p] }}
                     </button>
                   </div>
+                </div>
+                <div class="field">
+                  <label>Bangumi 条目 ID</label>
+                  <div class="bgm-fill-row">
+                    <label v-if="!editForm.providers.includes('bgm')" class="check-line">
+                      <input type="checkbox" v-model="editForm.fill_bgm_id" />
+                      扫描时自动补全缺失的 BGM ID
+                    </label>
+                    <button class="btn sm" @click="openMissingBGM(lib)">
+                      <AppIcon name="list" :size="14" /> 缺失 BGM ID
+                    </button>
+                  </div>
+                  <span class="hint">补全只写入 Bangumi 条目 ID,不覆盖 TMDB/本地 nfo 已刮削的标题与海报;手动补全始终可用。</span>
                 </div>
                 <div class="field">
                   <label>扫描排除(文件名)</label>
@@ -1740,25 +1769,6 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                 <label>限速突发数</label>
                 <input v-model.number="cfg.bgm.rate_burst" type="number" min="1" max="20" step="1" />
                 <span class="hint">令牌桶容量,默认 3。</span>
-              </div>
-              <div class="field wide">
-                <label>收藏同步</label>
-                <label class="check-line">
-                  <input type="checkbox" v-model="cfg.bgm.favorite_mark_watching" />
-                  在 DoriyaMedia 收藏番剧/电影时,同步把 Bangumi 条目标记为「在看」
-                </label>
-                <span class="hint">关闭后本地收藏只保存在 DoriyaMedia,不会修改 Bangumi 收藏状态。</span>
-              </div>
-              <div class="field wide">
-                <label>自动归档为「看过」</label>
-                <label class="check-line">
-                  <input type="checkbox" v-model="cfg.bgm.anime_auto_complete" />
-                  番剧全部正片看完后,自动把条目收藏改为看过
-                </label>
-                <label class="check-line">
-                  <input type="checkbox" v-model="cfg.bgm.movie_auto_complete" />
-                  剧场版看完后,自动把条目收藏改为看过
-                </label>
               </div>
               <div class="field wide">
                 <label>网络代理</label>
@@ -2416,6 +2426,12 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
       @close="issuesLibrary = null"
     />
 
+    <MissingBGMDialog
+      v-if="missingBGMLibrary"
+      :library="missingBGMLibrary"
+      @close="missingBGMLibrary = null"
+    />
+
     <PathScanDialog
       v-if="pathScanLibrary"
       :library="pathScanLibrary"
@@ -2661,6 +2677,8 @@ a.audit-show:hover { color: var(--brand); }
 .audit-note b { color: var(--text-3); }
 
 .type-picker { display: flex; gap: 8px; flex-wrap: wrap; }
+.bgm-fill-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bgm-fill-row .btn { margin-left: auto; }
 .test-line { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .ok-text { display: inline-flex; align-items: center; gap: 6px; color: #86efac; }
 .err-text { display: inline-flex; align-items: center; gap: 6px; color: #ffb3b3; }

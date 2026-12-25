@@ -150,7 +150,7 @@ func TestEnsureSeasonBGMIdentifiesSecondSeason(t *testing.T) {
 	m := NewManager(store, testBGMConfig(srv.URL))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	m.ensureSeasonBGM(ctx, show, season)
+	m.ensureSeasonBGM(ctx, lib, show, season)
 	if season.BGMID != 118335 {
 		t.Fatalf("season BGMID = %d, want 118335", season.BGMID)
 	}

@@ -149,7 +149,8 @@ func (s *Store) migrate() error {
 			exclude_folders TEXT NOT NULL DEFAULT '[]',
 			created_at TIMESTAMP NOT NULL,
 			poster_mode TEXT NOT NULL DEFAULT 'auto',
-			poster_path TEXT NOT NULL DEFAULT ''
+			poster_path TEXT NOT NULL DEFAULT '',
+			fill_bgm_id INTEGER NOT NULL DEFAULT 0
 		)`,
 		// The places one library scans. A library used to be bound to a single
 		// source; the row in `libraries` still names the first of these, so every
@@ -417,6 +418,7 @@ func (s *Store) migrateBangumiSchema() error {
 		{"bangumi_sync_jobs", "lease_token", `ALTER TABLE bangumi_sync_jobs ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`},
 		{"libraries", "poster_mode", `ALTER TABLE libraries ADD COLUMN poster_mode TEXT NOT NULL DEFAULT 'auto'`},
 		{"libraries", "poster_path", `ALTER TABLE libraries ADD COLUMN poster_path TEXT NOT NULL DEFAULT ''`},
+		{"libraries", "fill_bgm_id", `ALTER TABLE libraries ADD COLUMN fill_bgm_id INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, c := range columns {
 		if err := s.addColumn(c.table, c.name, c.ddl); err != nil {
@@ -1148,10 +1150,10 @@ func (s *Store) CreateLibrary(lib *models.Library) error {
 		lib.PosterMode = "auto"
 	}
 	res, err := s.DB.Exec(`INSERT INTO libraries
-		(name, type, source_id, path, providers, exclude_mode, excludes, exclude_folder_mode, exclude_folders, created_at, poster_mode, poster_path)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		(name, type, source_id, path, providers, exclude_mode, excludes, exclude_folder_mode, exclude_folders, created_at, poster_mode, poster_path, fill_bgm_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		lib.Name, lib.Type, lib.SourceID, lib.Path, lib.Providers, lib.ExcludeMode, lib.Excludes,
-		lib.ExcludeFolderMode, lib.ExcludeFolders, time.Now(), lib.PosterMode, lib.PosterPath)
+		lib.ExcludeFolderMode, lib.ExcludeFolders, time.Now(), lib.PosterMode, lib.PosterPath, boolToInt(lib.FillBGMID))
 	if err != nil {
 		return err
 	}
@@ -1170,9 +1172,9 @@ func (s *Store) UpdateLibrary(lib *models.Library) error {
 		lib.PosterMode = "auto"
 	}
 	_, err := s.DB.Exec(`UPDATE libraries SET name=?, type=?, source_id=?, path=?, providers=?,
-		exclude_mode=?, excludes=?, exclude_folder_mode=?, exclude_folders=?, poster_mode=?, poster_path=? WHERE id=?`,
+		exclude_mode=?, excludes=?, exclude_folder_mode=?, exclude_folders=?, poster_mode=?, poster_path=?, fill_bgm_id=? WHERE id=?`,
 		lib.Name, lib.Type, lib.SourceID, lib.Path, lib.Providers, lib.ExcludeMode, lib.Excludes,
-		lib.ExcludeFolderMode, lib.ExcludeFolders, lib.PosterMode, lib.PosterPath, lib.ID)
+		lib.ExcludeFolderMode, lib.ExcludeFolders, lib.PosterMode, lib.PosterPath, boolToInt(lib.FillBGMID), lib.ID)
 	return err
 }
 
@@ -1298,12 +1300,12 @@ func (s *Store) SetLibraryPoster(libraryID int64, mode, name string) error {
 }
 
 // libraryCols is the column list of every library query, in scanLibrary's order.
-const libraryCols = `id, name, type, source_id, path, providers, exclude_mode, excludes, exclude_folder_mode, exclude_folders, created_at, poster_mode, poster_path`
+const libraryCols = `id, name, type, source_id, path, providers, exclude_mode, excludes, exclude_folder_mode, exclude_folders, created_at, poster_mode, poster_path, fill_bgm_id`
 
 func scanLibrary(scan func(...any) error, lib *models.Library) error {
 	return scan(&lib.ID, &lib.Name, &lib.Type, &lib.SourceID, &lib.Path, &lib.Providers,
 		&lib.ExcludeMode, &lib.Excludes, &lib.ExcludeFolderMode, &lib.ExcludeFolders,
-		&lib.CreatedAt, &lib.PosterMode, &lib.PosterPath)
+		&lib.CreatedAt, &lib.PosterMode, &lib.PosterPath, &lib.FillBGMID)
 }
 
 func (s *Store) LibraryByID(id int64) (*models.Library, error) {
@@ -1391,10 +1393,17 @@ func (s *Store) ItemByID(id int64) (*models.Item, error) {
 	return it, nil
 }
 
-// ItemIDsByBGMIDs resolves Bangumi subject IDs to local items, preferring the
+// LocalItemRef identifies the local row matched to a Bangumi subject, including
+// its type so callers can route seasons to /season/ instead of /item/.
+type LocalItemRef struct {
+	ID   int64
+	Type string
+}
+
+// LocalItemsByBGMIDs resolves Bangumi subject IDs to local items, preferring the
 // title-level row when a subject has several.
-func (s *Store) ItemIDsByBGMIDs(ids []int) (map[int]int64, error) {
-	out := make(map[int]int64)
+func (s *Store) LocalItemsByBGMIDs(ids []int) (map[int]LocalItemRef, error) {
+	out := make(map[int]LocalItemRef)
 	seen := make(map[int]struct{}, len(ids))
 	unique := make([]any, 0, len(ids))
 	for _, id := range ids {
@@ -1410,7 +1419,7 @@ func (s *Store) ItemIDsByBGMIDs(ids []int) (map[int]int64, error) {
 	if len(unique) == 0 {
 		return out, nil
 	}
-	rows, err := s.DB.Query(`SELECT bgm_id, id FROM items
+	rows, err := s.DB.Query(`SELECT bgm_id, id, type FROM items
 		WHERE bgm_id IN (`+placeholders(len(unique))+`)
 		  AND library_id NOT IN (SELECT id FROM libraries WHERE name LIKE '__browse__%')
 		ORDER BY CASE type
@@ -1426,12 +1435,12 @@ func (s *Store) ItemIDsByBGMIDs(ids []int) (map[int]int64, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var bgmID int
-		var itemID int64
-		if err := rows.Scan(&bgmID, &itemID); err != nil {
+		var ref LocalItemRef
+		if err := rows.Scan(&bgmID, &ref.ID, &ref.Type); err != nil {
 			return nil, err
 		}
 		if _, exists := out[bgmID]; !exists {
-			out[bgmID] = itemID
+			out[bgmID] = ref
 		}
 	}
 	return out, rows.Err()
@@ -1484,6 +1493,31 @@ func (s *Store) ItemsByLibrary(libraryID int64, typ string, search string, sort 
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+// MissingBGMItems lists a library's titles that have no Bangumi subject id.
+// Seasons are included from season 2 on (season 1 inherits the show's subject),
+// and the ordering puts shows first so a season's parent is resolved before it.
+func (s *Store) MissingBGMItems(libraryID int64) ([]models.Item, error) {
+	items, err := s.queryItems(`SELECT `+itemCols+` FROM items
+		WHERE library_id=? AND bgm_id=0
+		  AND (type IN ('movie','show') OR (type='season' AND season > 1))
+		ORDER BY CASE type WHEN 'show' THEN 0 WHEN 'movie' THEN 1 ELSE 2 END,
+			name COLLATE NOCASE, season, id`, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []models.Item{}
+	}
+	return items, nil
+}
+
+// SetItemBGMID writes only the Bangumi subject id, leaving every other field
+// (including the provider's title and artwork) untouched.
+func (s *Store) SetItemBGMID(itemID int64, bgmID int) error {
+	_, err := s.DB.Exec(`UPDATE items SET bgm_id=? WHERE id=?`, bgmID, itemID)
+	return err
 }
 
 // ---------- favorites ----------
@@ -1554,6 +1588,45 @@ func (s *Store) ClearFavoriteTree(userID, itemID int64) error {
 			SELECT ? UNION SELECT i.id FROM items i JOIN tree t ON i.parent_id=t.id
 		) SELECT id FROM tree)`, userID, itemID)
 	return err
+}
+
+// TitleWatched reports whether the viewer has finished a film (any version
+// played) or every playable main episode of a show/season. Special collections
+// (season >= 91) are excluded, matching the progress-sync rules.
+func (s *Store) TitleWatched(userID, itemID int64) (bool, error) {
+	it, err := s.ItemByID(itemID)
+	if err != nil {
+		return false, err
+	}
+	switch it.Type {
+	case "movie":
+		var watched bool
+		err := s.DB.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM files f JOIN progress p ON p.file_id=f.id
+			WHERE f.item_id=? AND p.user_id=? AND p.played=1)`, itemID, userID).Scan(&watched)
+		return watched, err
+	case "show", "season":
+		var total, watched int
+		err := s.DB.QueryRow(`WITH RECURSIVE tree(id) AS (
+				SELECT id FROM items WHERE id=?
+				UNION ALL
+				SELECT i.id FROM items i JOIN tree t ON i.parent_id=t.id
+			)
+			SELECT COUNT(*), COALESCE(SUM(CASE WHEN EXISTS(
+					SELECT 1 FROM files f JOIN progress p ON p.file_id=f.id
+					WHERE f.item_id=i.id AND p.user_id=? AND p.played=1
+				) THEN 1 ELSE 0 END), 0)
+			FROM items i
+			WHERE i.id IN (SELECT id FROM tree) AND i.type='episode'
+			  AND EXISTS (SELECT 1 FROM files f WHERE f.item_id=i.id)
+			  AND NOT EXISTS (
+				SELECT 1 FROM items se
+				WHERE se.id=i.parent_id AND se.type='season' AND se.season >= 91
+			  )`, itemID, userID).Scan(&total, &watched)
+		return total > 0 && watched >= total, err
+	default:
+		return false, nil
+	}
 }
 
 func (s *Store) RecentItems(typ string, limit int) ([]models.Item, error) {

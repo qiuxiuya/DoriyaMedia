@@ -32,6 +32,7 @@ func (s *Server) embyFavorite(w http.ResponseWriter, r *http.Request, u *models.
 	// favorite made in either place shows up in the other. Unstarring a series
 	// also drops any episode rows a client wrote, or the show would stay on the
 	// 我的收藏 shelf with no visible star.
+	target := s.favoriteTitle(item)
 	if r.Method == http.MethodDelete {
 		err = s.Store.ClearFavoriteTree(u.ID, id)
 	} else {
@@ -41,9 +42,9 @@ func (s *Server) embyFavorite(w http.ResponseWriter, r *http.Request, u *models.
 		fail(w, 500, "Cannot update favorite state")
 		return
 	}
-	if r.Method != http.MethodDelete {
-		s.enqueueBangumiFavorite(u, s.favoriteTitle(item).ID)
-	}
+	// Both directions enqueue: the worker reconciles Bangumi with the current
+	// local favorite/watch state, so unstarring removes 在看 (or sets 看过).
+	s.enqueueBangumiFavorite(u, target.ID)
 	writeJSON(w, 200, s.embyItem(item, u, r)["UserData"])
 }
 
@@ -160,10 +161,10 @@ func (s *Server) handleFavoriteItem(w http.ResponseWriter, r *http.Request, u *m
 			fail(w, 500, "Cannot update favorite state")
 			return
 		}
-		s.enqueueBangumiFavorite(u, target.ID)
 	} else if err := s.Store.ClearFavoriteTree(u.ID, target.ID); err != nil {
 		fail(w, 500, "Cannot update favorite state")
 		return
 	}
+	s.enqueueBangumiFavorite(u, target.ID)
 	writeJSON(w, 200, map[string]any{"item_id": target.ID, "favorite": *body.Favorite})
 }

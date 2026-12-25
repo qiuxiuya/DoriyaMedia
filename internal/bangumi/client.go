@@ -230,6 +230,25 @@ func (c *Client) SetCollectionType(ctx context.Context, subjectID, collectionTyp
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("/v0/users/-/collections/%d", subjectID), body, nil)
 }
 
+// DeleteCollection removes a subject from the viewer's collection (取消收藏).
+// The v0 API has no delete/uncollect operation; the legacy collection endpoint
+// still provides it and accepts the same personal access token. A subject that
+// is already absent is treated as success.
+func (c *Client) DeleteCollection(ctx context.Context, subjectID int) error {
+	if subjectID <= 0 {
+		return fmt.Errorf("Bangumi 条目 ID 无效")
+	}
+	err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/collection/%d", subjectID), nil, nil)
+	if err == nil {
+		return nil
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
 // HasCollection checks the viewer's collection before creating one. If the
 // subject is already in any collection state, progress sync must preserve that
 // state rather than overwriting it with 在看.

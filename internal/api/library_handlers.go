@@ -409,6 +409,7 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request, use
 		Providers      providersField `json:"providers"`
 		Excludes       excludesField  `json:"excludes"`
 		FolderExcludes excludesField  `json:"exclude_folders"`
+		FillBGMID      *bool          `json:"fill_bgm_id"`
 	}
 	if err := readBody(r, &req); err != nil || req.Name == "" {
 		fail(w, 400, "名称不能为空")
@@ -422,6 +423,9 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request, use
 	}
 	lib := req.Library
 	lib.Providers = string(req.Providers)
+	if req.FillBGMID != nil {
+		lib.FillBGMID = *req.FillBGMID
+	}
 	if lib.Type != "movie" && lib.Type != "series" {
 		lib.Type = "movie"
 	}
@@ -481,6 +485,7 @@ func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request, use
 		Providers      providersField `json:"providers"`
 		Excludes       excludesField  `json:"excludes"`
 		FolderExcludes excludesField  `json:"exclude_folders"`
+		FillBGMID      *bool          `json:"fill_bgm_id"`
 	}
 	if err := readBody(r, &req); err != nil {
 		fail(w, 400, err.Error())
@@ -537,6 +542,11 @@ func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request, use
 	switch req.PosterMode {
 	case "auto", "static":
 		lib.PosterMode = req.PosterMode
+	}
+	// A client that does not send the switch keeps the stored value; false is a
+	// real answer from the settings form (turn id-only filling off).
+	if req.FillBGMID != nil {
+		lib.FillBGMID = *req.FillBGMID
 	}
 	if err := s.Store.UpdateLibrary(lib); err != nil {
 		fail(w, 500, err.Error())

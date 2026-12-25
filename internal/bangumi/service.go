@@ -324,10 +324,12 @@ func (s *Service) EnqueueWatched(userID, fileID int64) error {
 	return nil
 }
 
-// EnqueueFavorite pushes a local favorite's title to Bangumi as 在看. It uses
-// the same durable queue as episode writes so the favorite button never waits
-// on api.bgm.tv. A show/movie without a Bangumi subject, without a connected
-// account, or without an identifiable file is a silent no-op.
+// EnqueueFavorite reconciles a local favorite change (favorite or unfavorite)
+// with Bangumi. It uses the same durable queue as episode writes so the
+// favorite button never waits on api.bgm.tv; the worker reads the latest local
+// favorite/watch state, so quick toggles converge on the final state. A
+// show/movie without a Bangumi subject, without a connected account, or without
+// an identifiable file is a silent no-op.
 func (s *Service) EnqueueFavorite(userID, itemID int64) error {
 	if s.Cfg != nil && !s.Cfg.BGM.FavoriteMarkWatching {
 		return nil
@@ -571,7 +573,7 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	}
 	token, legacy, err := s.decryptUserToken(a.UserID, a.TokenEnc)
 	if err != nil {
-		s.finishJob(job, fmt.Errorf("Bangumi 令牌无法解密,请在账号设置中重新连接 Bangumi: %w", err), now, true)
+		s.finishJob(job, fmt.Errorf("Bangumi 令牌无法解密,请在追番设置中重新连接 Bangumi: %w", err), now, true)
 		return true, nil
 	}
 	if legacy {
@@ -591,7 +593,7 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 		return true, s.completeJob(job, now)
 	}
 	if job.Target == models.BangumiTargetFavorite {
-		if err := s.syncFavoriteWatching(ctx, client, a.Username, job.SubjectID); err != nil {
+		if err := s.syncFavoriteState(ctx, client, job.UserID, job.FileID, a.Username, job.SubjectID); err != nil {
 			s.handleSyncError(job, err, now)
 			return true, nil
 		}
@@ -707,24 +709,73 @@ func (s *Service) maybeAutoCompleteEpisode(ctx context.Context, client *Client, 
 	}
 }
 
-// syncFavoriteWatching marks a locally favorited title as 在看. An existing
-// 看过 is preserved rather than reopened; any other state (missing, 想看, 搁置,
-// 抛弃) moves to 在看. 在看 is already the desired state and costs no write.
-func (s *Service) syncFavoriteWatching(ctx context.Context, client *Client, username string, subjectID int) error {
+// favoriteTitleForFile walks from a job's file to the title row a favorite
+// belongs to (episode -> season -> show, or the movie itself).
+func (s *Service) favoriteTitleForFile(fileID int64) (*models.Item, error) {
+	f, err := s.Store.FileByID(fileID)
+	if err != nil {
+		return nil, err
+	}
+	it, err := s.Store.ItemByID(f.ItemID)
+	if err != nil {
+		return nil, err
+	}
+	for depth := 0; depth < 3 && it.ParentID != nil; depth++ {
+		parent, err := s.Store.ItemByID(*it.ParentID)
+		if err != nil {
+			return nil, err
+		}
+		it = parent
+	}
+	return it, nil
+}
+
+// syncFavoriteState reconciles Bangumi's collection with the current local
+// favorite and watch state. The job carries no "add/remove" action on purpose:
+// processing it reads the latest local state, so quick favorite/unfavorite
+// changes and retries converge on the final state.
+//
+//   - Finished locally (film played or all main episodes watched): 看过, even
+//     when the local favorite was removed.
+//   - Favorited and unfinished: 在看, preserving an existing 看过.
+//   - Unfavorited and unfinished: remove from 在看 only; other collection
+//     states (看过/想看/搁置/抛弃) are left untouched.
+func (s *Service) syncFavoriteState(ctx context.Context, client *Client, userID, fileID int64, username string, subjectID int) error {
 	if s.Cfg != nil && !s.Cfg.BGM.FavoriteMarkWatching {
 		return nil
+	}
+	title, err := s.favoriteTitleForFile(fileID)
+	if err != nil {
+		return err
+	}
+	favored, err := s.Store.IsFavoriteTree(userID, title.ID)
+	if err != nil {
+		return err
+	}
+	completed, err := s.Store.TitleWatched(userID, title.ID)
+	if err != nil {
+		return err
 	}
 	st, err := client.SubjectCollection(ctx, username, subjectID)
 	if err != nil {
 		return err
 	}
-	if st != nil {
-		switch st.Type {
-		case CollectionDoing, CollectionDone:
+	if completed {
+		if st != nil && st.Type == CollectionDone {
 			return nil
 		}
+		return client.SetCollectionType(ctx, subjectID, CollectionDone)
 	}
-	return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	if favored {
+		if st != nil && (st.Type == CollectionDone || st.Type == CollectionDoing) {
+			return nil
+		}
+		return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	}
+	if st == nil || st.Type != CollectionDoing {
+		return nil
+	}
+	return client.DeleteCollection(ctx, subjectID)
 }
 
 // syncMovieWatched applies a finished film's action. A film has no episode

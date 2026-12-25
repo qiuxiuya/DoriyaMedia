@@ -357,54 +357,105 @@ func (m *Manager) bgmSubjectForSeason(ctx context.Context, b *BangumiClient, que
 	return &results[best]
 }
 
+// bgmIDFillAllowed reports whether the pass should record a Bangumi subject id
+// after another provider won: either bgm is one of the scrape sources, or the
+// library's FillBGMID switch asks for the id alone.
+func bgmIDFillAllowed(lib *models.Library) bool {
+	return lib != nil && (providerEnabled(lib, "bgm") || lib.FillBGMID)
+}
+
+// searchBGMBest resolves a title against Bangumi, retrying with the original
+// title when the localized one found nothing. TMDB writes its zh-CN title into
+// Name and keeps original_name in OriginalTitle; Bangumi indexes the original
+// title too, so the fallback recovers titles whose Chinese names differ.
+func (m *Manager) searchBGMBest(ctx context.Context, name, original string, year, season int) (*BgmSubject, error) {
+	name, original = strings.TrimSpace(name), strings.TrimSpace(original)
+	var (
+		sub *BgmSubject
+		err error
+	)
+	if name != "" {
+		if season > 0 {
+			sub, err = m.searchBGMForSeason(ctx, name, year, season)
+		} else {
+			sub, err = m.searchBGM(ctx, name, year)
+		}
+	}
+	if err != nil || sub != nil {
+		return sub, err
+	}
+	if original != "" && !strings.EqualFold(original, name) {
+		if season > 0 {
+			return m.searchBGMForSeason(ctx, original, year, season)
+		}
+		return m.searchBGM(ctx, original, year)
+	}
+	return nil, nil
+}
+
 // fillShowBGMIDIfEnabled records a show's Bangumi subject when another provider
 // (nfo / TMDB) won the metadata pass but the library asks for Bangumi too.
 // Progress sync keys on bgm_id, so leaving it empty because NFO won would make
 // the library unsyncable. Only the id is stored; the winning provider's title
-// and artwork are preserved.
+// and artwork are preserved. FillBGMID enables the same id-only fill for a
+// library that does not scrape from Bangumi.
 func (m *Manager) fillShowBGMIDIfEnabled(ctx context.Context, lib *models.Library, show *models.Item) {
-	if show == nil || show.BGMID > 0 || lib == nil || !providerEnabled(lib, "bgm") || !m.bgm().Enabled() {
+	if show == nil || show.BGMID > 0 || !bgmIDFillAllowed(lib) || !m.bgm().Enabled() {
 		return
 	}
-	sub, err := m.searchBGMForSeason(ctx, show.Name, show.Year, 1)
+	sub, err := m.searchBGMBest(ctx, show.Name, show.OriginalTitle, show.Year, 1)
 	if err != nil || sub == nil {
 		return
 	}
 	show.BGMID = sub.ID
-	if err := m.Store.UpdateItemMeta(show); err != nil {
+	if err := m.Store.SetItemBGMID(show.ID, sub.ID); err != nil {
 		log.Printf("metadata: 保存剧集 %d 的 Bangumi 条目失败: %v", show.ID, err)
 	}
 }
 
 // fillMovieBGMIDIfEnabled is fillShowBGMIDIfEnabled for films.
 func (m *Manager) fillMovieBGMIDIfEnabled(ctx context.Context, lib *models.Library, it *models.Item) {
-	if it == nil || it.BGMID > 0 || lib == nil || !providerEnabled(lib, "bgm") || !m.bgm().Enabled() {
+	if it == nil || it.BGMID > 0 || !bgmIDFillAllowed(lib) || !m.bgm().Enabled() {
 		return
 	}
-	sub, err := m.searchBGM(ctx, it.Name, it.Year)
+	sub, err := m.searchBGMBest(ctx, it.Name, it.OriginalTitle, it.Year, 0)
 	if err != nil || sub == nil {
 		return
 	}
 	it.BGMID = sub.ID
-	if err := m.Store.UpdateItemMeta(it); err != nil {
+	if err := m.Store.SetItemBGMID(it.ID, sub.ID); err != nil {
 		log.Printf("metadata: 保存电影 %d 的 Bangumi 条目失败: %v", it.ID, err)
 	}
 }
 
 // ensureSeasonBGM identifies a season item's own Bangumi subject when the
 // season is separate from season 1. Season 1 keeps using the show's subject.
-func (m *Manager) ensureSeasonBGM(ctx context.Context, show, season *models.Item) {
+// When the library does not scrape from Bangumi, FillBGMID still records just
+// the id so progress sync can resolve the season; no metadata is overwritten.
+func (m *Manager) ensureSeasonBGM(ctx context.Context, lib *models.Library, show, season *models.Item) {
 	if show == nil || season == nil || season.BGMID > 0 || show.BGMID <= 0 {
 		return
 	}
 	if season.Season <= 1 || season.Season > 90 {
 		return
 	}
-	sub, err := m.searchBGMForSeason(ctx, show.Name, show.Year, season.Season)
+	if !bgmIDFillAllowed(lib) || !m.bgm().Enabled() {
+		return
+	}
+	sub, err := m.searchBGMBest(ctx, show.Name, show.OriginalTitle, show.Year, season.Season)
 	if err != nil {
 		return
 	}
 	if sub == nil {
+		return
+	}
+	if !providerEnabled(lib, "bgm") {
+		if err := m.Store.SetItemBGMID(season.ID, sub.ID); err != nil {
+			log.Printf("metadata: 保存季度 %d 的 Bangumi 条目失败: %v", season.ID, err)
+			return
+		}
+		season.BGMID = sub.ID
+		logApproxSeason(show, season, sub)
 		return
 	}
 	season.BGMID = sub.ID

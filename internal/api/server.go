@@ -57,6 +57,11 @@ type Server struct {
 	// polling. See catalog_handlers.go.
 	importsMu sync.Mutex
 	imports   map[string]*importJob
+
+	// bgmFillJobs tracks id-only Bangumi fill passes so the settings dialog can
+	// poll progress. See bgm_fill_handlers.go.
+	bgmFillMu   sync.Mutex
+	bgmFillJobs map[int64]*bgmFillJob
 }
 
 func New(store *db.Store, cfg *config.Config, scanner *scan.Scanner, meta *metadata.Manager, engine *media.Engine, webFS fs.FS, version string) *Server {
@@ -313,6 +318,11 @@ func (s *Server) Handler() http.Handler {
 	// what a scan could not place: files this library's type cannot take, and
 	// items no provider could identify
 	mux.HandleFunc("GET /api/libraries/{id}/issues", s.requireAdmin(s.handleLibraryIssues))
+	// missing Bangumi ids and the id-only fill/curation endpoints
+	mux.HandleFunc("GET /api/libraries/{id}/bgm-missing", s.requireAdmin(s.handleLibraryMissingBGM))
+	mux.HandleFunc("POST /api/libraries/{id}/bgm-auto-fill", s.requireAdmin(s.handleLibraryAutoFillBGM))
+	mux.HandleFunc("GET /api/libraries/{id}/bgm-auto-fill", s.requireAdmin(s.handleLibraryAutoFillStatus))
+	mux.HandleFunc("POST /api/items/{id}/bgm-id", s.requireAdmin(s.handleItemBindBGM))
 
 	// subtitle audit (which BDRip episodes have no subtitles at all)
 	mux.HandleFunc("POST /api/libraries/{id}/subtitle-audit", s.requireAdmin(s.handleSubtitleAuditStart))
@@ -371,6 +381,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/bangumi/account", s.requireAuth(s.handleBangumiDisconnect))
 	mux.HandleFunc("PUT /api/bangumi/account/settings", s.requireAuth(s.handleBangumiSettings))
 	mux.HandleFunc("POST /api/bangumi/account/sync", s.requireAuth(s.handleBangumiBackfill))
+	mux.HandleFunc("GET /api/bangumi/auto-complete", s.requireAuth(s.handleBangumiAutoComplete))
+	mux.HandleFunc("PUT /api/bangumi/auto-complete", s.requireAdmin(s.handleBangumiAutoCompleteUpdate))
 	mux.HandleFunc("GET /api/bangumi/collections", s.requireAuth(s.handleBangumiCollections))
 	mux.HandleFunc("GET /api/bangumi/cover", s.requireAuth(s.handleBangumiCover))
 

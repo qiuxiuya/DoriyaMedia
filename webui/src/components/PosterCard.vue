@@ -4,6 +4,7 @@ import AppIcon from './AppIcon.vue'
 import BiliBadge from './BiliBadge.vue'
 import SmartImage from './SmartImage.vue'
 import { imgUrl, artIf } from '../api.js'
+import { searchTarget } from '../search.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -16,7 +17,7 @@ const props = defineProps({
   badge: { type: String, default: '' },
 })
 
-const target = computed(() => props.to || `/item/${props.item.id}`)
+const target = computed(() => props.to || searchTarget(props.item))
 const quick = computed(() => props.quickTo || target.value)
 const poster = computed(() => artIf(props.item, 'poster'))
 const year = computed(() => (props.item.year ? String(props.item.year) : ''))

@@ -9,6 +9,7 @@ import SkeletonGrid from '../components/SkeletonGrid.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ScanIssuesDialog from '../components/ScanIssuesDialog.vue'
 import { isAdmin } from '../auth.js'
+import { searchTarget } from '../search.js'
 
 const route = useRoute()
 const libId = computed(() => route.params.id)
@@ -177,7 +178,7 @@ function reset() { search.value = ''; type.value = isSeries.value ? 'show' : '';
         <!-- list -->
         <div v-else v-reveal.stagger class="list">
           <router-link
-            v-for="(it, i) in items" :key="it.id" :to="`/item/${it.id}`" class="list-row"
+            v-for="(it, i) in items" :key="it.id" :to="searchTarget(it)" class="list-row"
             :style="{ '--i': Math.min(i, 11) }"
           >
             <div class="thumb">

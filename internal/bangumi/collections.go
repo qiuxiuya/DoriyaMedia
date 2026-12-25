@@ -111,7 +111,7 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 			subjectIDs = append(subjectIDs, subjectID)
 		}
 	}
-	localItems, err := s.Store.ItemIDsByBGMIDs(subjectIDs)
+	localItems, err := s.Store.LocalItemsByBGMIDs(subjectIDs)
 	if err != nil {
 		return nil, fmt.Errorf("匹配本地媒体库失败: %w", err)
 	}
@@ -125,6 +125,7 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 		if subjectID <= 0 {
 			continue
 		}
+		local := localItems[subjectID]
 		page.Items = append(page.Items, models.BangumiCollectionItem{
 			SubjectID: subjectID,
 			Name:      subject.Name,
@@ -140,7 +141,8 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 			CollectionType: collection.Type,
 			EpStatus:       collection.EpStatus,
 			UpdatedAt:      collection.UpdatedAt,
-			LocalItemID:    localItems[subjectID],
+			LocalItemID:    local.ID,
+			LocalItemType:  local.Type,
 		})
 	}
 	page.Total = max(remote.Total, 0)

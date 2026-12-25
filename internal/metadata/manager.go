@@ -718,7 +718,7 @@ func (m *Manager) EnrichFiles(lib *models.Library, files []models.MediaFile, rep
 			continue
 		}
 		if show := showByID[*season.ParentID]; show != nil {
-			m.ensureSeasonBGM(ctx, show, season)
+			m.ensureSeasonBGM(ctx, lib, show, season)
 		}
 	}
 	_ = forEach(ctx, len(targets), workers, func(i int) error {
@@ -828,7 +828,7 @@ func (m *Manager) enrichSeries(ctx context.Context, drv source.Driver, lib *mode
 		// Identify the season's own Bangumi subject before its episodes, so a
 		// separate second-season entry is not scraped from the show's first
 		// season subject.
-		m.ensureSeasonBGM(ctx, &w.show, &w.season)
+		m.ensureSeasonBGM(ctx, lib, &w.show, &w.season)
 		for k := range w.kids {
 			if ctx.Err() != nil {
 				return nil

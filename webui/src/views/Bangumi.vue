@@ -2,16 +2,14 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import AppIcon from '../components/AppIcon.vue'
-import AccountDialog from '../components/AccountDialog.vue'
 import BangumiCard from '../components/BangumiCard.vue'
+import BangumiSettingsDialog from '../components/BangumiSettingsDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import SkeletonGrid from '../components/SkeletonGrid.vue'
-import SmartImage from '../components/SmartImage.vue'
 
 const PAGE_SIZE = 50
 
 const filters = [
-  { value: 0, label: '全部' },
   { value: 3, label: '在看' },
   { value: 1, label: '想看' },
   { value: 2, label: '看过' },
@@ -19,7 +17,7 @@ const filters = [
   { value: 5, label: '抛弃' },
 ]
 
-const activeFilter = ref(0)
+const activeFilter = ref(3)
 const account = ref(null)
 const items = ref([])
 const total = ref(0)
@@ -30,19 +28,10 @@ const initialized = ref(false)
 const loading = ref(true)
 const loadingMore = ref(false)
 const error = ref('')
-const accountOpen = ref(false)
+const settingsOpen = ref(false)
 let requestSeq = 0
 
-const filterLabel = computed(() => filters.find((f) => f.value === activeFilter.value)?.label || '全部')
-const accountName = computed(() => account.value?.nickname || account.value?.username || 'Bangumi 用户')
-const avatarLetter = computed(() => accountName.value.slice(0, 1).toUpperCase())
-// 头像同样来自 lain.bgm.tv，走站内封面代理才能复用缓存并避开浏览器直连图片域名。
-const avatarSrc = computed(() => {
-  const raw = account.value?.avatar_url || ''
-  if (!raw) return ''
-  return raw.startsWith('/') ? raw : `/api/bangumi/cover?url=${encodeURIComponent(raw)}`
-})
-const heroCovers = computed(() => items.value.filter((it) => it.cover_url).slice(0, 7))
+const filterLabel = computed(() => filters.find((f) => f.value === activeFilter.value)?.label || '在看')
 const shownCount = computed(() => items.value.length)
 
 async function load({ append = false } = {}) {
@@ -103,7 +92,7 @@ function chooseFilter(value) {
 }
 
 watch(activeFilter, () => load())
-watch(accountOpen, (open, wasOpen) => {
+watch(settingsOpen, (open, wasOpen) => {
   if (wasOpen && !open) load()
 })
 onMounted(load)
@@ -111,56 +100,6 @@ onMounted(load)
 
 <template>
   <div class="page bangumi-page">
-    <header class="hero" :class="{ empty: initialized && !connected }">
-      <div v-if="connected && heroCovers.length" class="hero-mosaic" aria-hidden="true">
-        <SmartImage
-          v-for="(cover, i) in heroCovers"
-          :key="cover.subject_id"
-          :src="cover.cover_url"
-          :alt="cover.name_cn || cover.name"
-          :seed="cover.name_cn || cover.name"
-          :eager="true"
-          :style="{ '--i': i }"
-        />
-      </div>
-      <div class="hero-glow"></div>
-      <div class="hero-scrim"></div>
-
-      <div class="hero-inner">
-        <div class="hero-copy">
-          <div class="eyebrow-row">
-            <span class="brand-mark">B</span>
-            <span class="eyebrow">Bangumi archive</span>
-          </div>
-          <h1>我的追番<span>.</span></h1>
-          <p v-if="connected">Bangumi 收藏与本地媒体库放在一起。</p>
-          <p v-else>绑定 Bangumi 账户即可查看收藏与追番进度。</p>
-        </div>
-
-        <div v-if="connected" class="identity">
-          <span class="avatar">
-            <img
-              v-if="avatarSrc"
-              :src="avatarSrc"
-              :alt="accountName"
-              referrerpolicy="no-referrer"
-            />
-            <span v-else>{{ avatarLetter }}</span>
-          </span>
-          <span class="identity-copy">
-            <b>{{ accountName }}</b>
-            <span>@{{ account?.username || 'bangumi' }}</span>
-          </span>
-          <span class="live"><i></i> 已连接</span>
-        </div>
-
-        <div v-if="connected" class="hero-count">
-          <b>{{ total }}</b>
-          <span>部{{ filterLabel }}收藏</span>
-        </div>
-      </div>
-    </header>
-
     <div v-if="error && connected" class="flash err mt-4">
       <AppIcon name="alert" :size="16" />
       <span>{{ error }}</span>
@@ -197,7 +136,7 @@ onMounted(load)
           <h2>把 Bangumi 收藏搬到这里</h2>
           <p>每位用户可绑定自己的 Bangumi 账户,同步展示收藏、已看集数与可播放的番剧。</p>
           <div class="connect-actions">
-            <button class="btn primary" @click="accountOpen = true">
+            <button class="btn primary" @click="settingsOpen = true">
               <AppIcon name="link" :size="16" /> 连接 Bangumi
             </button>
             <a
@@ -243,7 +182,7 @@ onMounted(load)
           <button class="icon-btn round" title="刷新收藏" :disabled="loading" @click="load()">
             <AppIcon name="refresh" :size="17" :class="{ spin: loading }" />
           </button>
-          <button class="icon-btn round" title="账号设置" @click="accountOpen = true">
+          <button class="icon-btn round" title="追番设置" @click="settingsOpen = true">
             <AppIcon name="settings" :size="17" />
           </button>
         </div>
@@ -251,8 +190,8 @@ onMounted(load)
 
       <div class="result-head">
         <div>
-          <span class="eyebrow">{{ filterLabel === '全部' ? 'Collection' : filterLabel }}</span>
-          <h2>{{ filterLabel === '全部' ? '全部动画收藏' : `${filterLabel}的动画` }}</h2>
+          <span class="eyebrow">{{ filterLabel }}</span>
+          <h2>{{ filterLabel }}的动画</h2>
         </div>
         <span class="result-count">
           <b>{{ shownCount }}</b> / {{ total }} 部
@@ -271,7 +210,7 @@ onMounted(load)
       <EmptyState
         v-else-if="!loading"
         icon="bookmark"
-        :title="activeFilter ? `没有${filterLabel}的动画` : 'Bangumi 收藏还是空的'"
+        :title="`没有${filterLabel}的动画`"
         text="换一个收藏状态看看，或者到 Bangumi 添加一些动画。"
       >
         <a
@@ -290,178 +229,12 @@ onMounted(load)
       </div>
     </template>
 
-    <AccountDialog v-model:open="accountOpen" />
+    <BangumiSettingsDialog v-model:open="settingsOpen" />
   </div>
 </template>
 
 <style scoped>
 .bangumi-page { padding-top: clamp(20px, 3vw, 36px); }
-
-.hero {
-  position: relative;
-  min-height: 270px;
-  overflow: hidden;
-  display: flex;
-  align-items: flex-end;
-  border-radius: var(--r-xl);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  background:
-    radial-gradient(80% 140% at 92% -20%, rgba(240, 169, 46, 0.28), transparent 55%),
-    radial-gradient(70% 100% at 10% 120%, rgba(70, 117, 189, 0.22), transparent 62%),
-    linear-gradient(135deg, #15171c, #090a0d 72%);
-  box-shadow: var(--sh-2);
-}
-.hero.empty { min-height: 220px; }
-.hero-mosaic {
-  position: absolute;
-  inset: -30% -8% -35% 44%;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  transform: rotate(-8deg) skewY(2deg);
-  opacity: 0.62;
-}
-.hero-mosaic :deep(.smart-img) {
-  min-height: 0;
-  border-radius: 9px;
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
-}
-.hero-mosaic :deep(.smart-img:nth-child(2n)) { transform: translateY(42px); }
-.hero-mosaic :deep(.smart-img:nth-child(3n)) { transform: translateY(-24px); }
-.hero-mosaic :deep(img) { filter: saturate(0.78) brightness(0.72); }
-.hero-mosaic :deep(.fallback) { filter: saturate(0.8) brightness(0.7); }
-.hero-glow {
-  position: absolute;
-  width: 360px;
-  height: 360px;
-  left: 28%;
-  top: -250px;
-  border-radius: 50%;
-  background: rgba(255, 202, 98, 0.26);
-  filter: blur(80px);
-  pointer-events: none;
-}
-.hero-scrim {
-  position: absolute;
-  inset: 0;
-  background:
-    linear-gradient(90deg, rgba(7, 8, 11, 0.97) 0%, rgba(7, 8, 11, 0.82) 40%, rgba(7, 8, 11, 0.16) 76%),
-    linear-gradient(to top, rgba(7, 8, 11, 0.92), transparent 56%);
-}
-.hero-inner {
-  position: relative;
-  z-index: 2;
-  width: 100%;
-  padding: clamp(26px, 4vw, 44px);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 24px 44px;
-}
-.hero-copy { grid-column: 1; max-width: 680px; }
-.eyebrow-row { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  border-radius: 8px;
-  background: #f091a8;
-  color: #32101a;
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 900;
-  box-shadow: 0 6px 20px rgba(240, 145, 168, 0.26);
-}
-.hero-copy .eyebrow { color: #f3b1c1; }
-.hero h1 {
-  font-family: var(--font-display);
-  font-size: clamp(42px, 6.2vw, 82px);
-  font-weight: 850;
-  letter-spacing: -0.055em;
-  line-height: 0.96;
-}
-.hero h1 span { color: var(--brand); }
-.hero-copy p {
-  max-width: 48ch;
-  margin: 16px 0 0;
-  color: var(--text-3);
-  font-size: var(--fs-13);
-}
-.identity {
-  grid-column: 1;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: fit-content;
-  margin-top: -8px;
-  padding: 7px 11px 7px 7px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: var(--r-pill);
-  background: rgba(5, 6, 9, 0.52);
-  backdrop-filter: blur(12px);
-}
-.avatar {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  overflow: hidden;
-  flex: none;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: linear-gradient(145deg, #494d57, #20242b);
-  color: #fff;
-  font-size: var(--fs-12);
-  font-weight: 750;
-}
-.avatar img { width: 100%; height: 100%; object-fit: cover; }
-.identity-copy { display: flex; flex-direction: column; line-height: 1.25; }
-.identity-copy b { font-size: var(--fs-12); font-weight: 700; }
-.identity-copy span { color: var(--text-4); font-size: 10.5px; }
-.live {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 4px;
-  color: #a9e7bb;
-  font-size: 10.5px;
-  font-weight: 650;
-}
-.live i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--ok);
-  box-shadow: 0 0 8px rgba(74, 222, 128, 0.72);
-}
-.hero-count {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  align-self: center;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  padding-left: 30px;
-  text-align: right;
-}
-.hero-count b {
-  font-family: var(--font-display);
-  font-size: clamp(56px, 8vw, 104px);
-  font-weight: 800;
-  line-height: 0.8;
-  letter-spacing: -0.065em;
-  font-variant-numeric: tabular-nums;
-  text-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
-}
-.hero-count span {
-  margin-top: 13px;
-  color: rgba(255, 255, 255, 0.62);
-  font-size: var(--fs-12);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
 
 .retry {
   margin-left: auto;
@@ -586,30 +359,10 @@ onMounted(load)
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 900px) {
-  .hero-inner { grid-template-columns: minmax(0, 1fr) auto; }
-  .hero-mosaic { left: 52%; opacity: 0.48; }
   .bangumi-link { display: none; }
 }
 @media (max-width: 720px) {
   .bangumi-page { padding-top: 14px; }
-  .hero { min-height: 236px; border-radius: var(--r-l); }
-  .hero-mosaic { inset: -18% -30% -24% 46%; grid-template-columns: repeat(3, 1fr); opacity: 0.34; }
-  .hero-inner {
-    padding: 24px 20px;
-    gap: 20px;
-    grid-template-columns: 1fr;
-  }
-  .hero-copy p { max-width: 34ch; }
-  .identity { grid-column: 1; margin-top: -5px; }
-  .hero-count {
-    position: absolute;
-    right: 20px;
-    top: 24px;
-    padding: 0;
-    align-self: auto;
-  }
-  .hero-count b { font-size: 48px; }
-  .hero-count span { margin-top: 8px; font-size: 10.5px; }
   .connect-panel { grid-template-columns: 1fr; padding: 22px; }
   .connect-icon { width: 48px; height: 48px; border-radius: 14px; }
   .connect-steps { grid-template-columns: 1fr; }
@@ -626,9 +379,6 @@ onMounted(load)
   .bgm-grid { gap: 24px 12px; }
 }
 @media (max-width: 430px) {
-  .hero h1 { font-size: 46px; }
-  .hero-copy p { font-size: var(--fs-12); }
-  .live { display: none; }
   .connect-actions .btn { flex: 1 1 auto; justify-content: center; }
   .bgm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .result-count { font-size: 10.5px; }

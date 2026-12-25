@@ -133,6 +133,11 @@ type Library struct {
 	// or "static" (the user picked a cover, cached as library_<id>_poster.*).
 	PosterMode string `json:"poster_mode"`
 	PosterPath string `json:"poster_path"`
+	// FillBGMID asks a scan to fill missing Bangumi subject ids from the
+	// already-scraped TMDB/NFO metadata when the bgm provider is not enabled.
+	// Only the id is stored; titles and artwork keep coming from the winning
+	// provider. When bgm is enabled the normal pass already records the id.
+	FillBGMID bool `json:"fill_bgm_id"`
 	// Sources is every place this library scans. SourceID/Path above stay in
 	// step with the first entry, so anything that only knows about one source
 	// keeps working; a library with no entries at all is read as that one.
@@ -344,6 +349,9 @@ type BangumiCollectionItem struct {
 	EpStatus       int     `json:"ep_status"`
 	UpdatedAt      string  `json:"updated_at"`
 	LocalItemID    int64   `json:"local_item_id"`
+	// LocalItemType decides the route: a season row opens /season/{id} rather
+	// than /item/{id}.
+	LocalItemType string `json:"local_item_type,omitempty"`
 }
 
 // ScanState is the snapshot of a scan's counters, as the settings page reads

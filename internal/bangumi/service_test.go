@@ -3,6 +3,7 @@ package bangumi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -484,6 +485,9 @@ func TestEnqueueFavoriteMarksWatching(t *testing.T) {
 
 	show := &models.Item{Type: "show", Name: "favorite show", BGMID: 100}
 	addLibraryAndFile(t, s, u.ID, show)
+	if err := s.Store.SetFavorite(u.ID, show.ID, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.EnqueueFavorite(u.ID, show.ID); err != nil {
 		t.Fatalf("EnqueueFavorite: %v", err)
 	}
@@ -523,6 +527,130 @@ func TestEnqueueFavoriteMarksWatching(t *testing.T) {
 	}
 	if more, err := s.processOne(context.Background()); err != nil || more {
 		t.Fatalf("disabled favorite should not enqueue: more=%v err=%v", more, err)
+	}
+}
+
+func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
+	bgmlimit.ResetForTest()
+	s, _ := newTestServiceWithDB(t)
+	u := addUserAndAccount(t, s, "alice")
+
+	src := &models.Source{Name: "local", Type: "local", Config: `{"root":"/tmp"}`}
+	if err := s.Store.CreateSource(src); err != nil {
+		t.Fatal(err)
+	}
+	lib := &models.Library{Name: "test", Type: "series", SourceID: src.ID, Path: "/", Providers: `["bgm"]`}
+	if err := s.Store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	makeShow := func(bgmID int, watched bool) *models.Item {
+		t.Helper()
+		show := &models.Item{LibraryID: lib.ID, Type: "show", Name: fmt.Sprintf("show %d", bgmID), BGMID: bgmID}
+		if err := s.Store.InsertItem(show); err != nil {
+			t.Fatal(err)
+		}
+		season := &models.Item{LibraryID: lib.ID, Type: "season", ParentID: &show.ID, Name: "S1", Season: 1}
+		if err := s.Store.InsertItem(season); err != nil {
+			t.Fatal(err)
+		}
+		ep := &models.Item{LibraryID: lib.ID, Type: "episode", ParentID: &season.ID, Name: "E1", Season: 1, Episode: 1}
+		if err := s.Store.InsertItem(ep); err != nil {
+			t.Fatal(err)
+		}
+		f := &models.MediaFile{ItemID: ep.ID, SourceID: src.ID, Path: fmt.Sprintf("/tmp/%d.mkv", bgmID), Size: 1, MTime: 1}
+		id, err := s.Store.UpsertFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.ID = id
+		if watched {
+			if err := s.Store.SaveProgress(&models.Progress{
+				UserID: u.ID, FileID: f.ID, ItemID: ep.ID, Position: 100, Duration: 100, Played: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return show
+	}
+	watchedShow := makeShow(100, true)
+	unfinishedShow := makeShow(200, false)
+
+	var mu sync.Mutex
+	collectionType := 0 // 0 means the collection is absent (404)
+	postedType := 0
+	deletedPath := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/users/alice/collections/"):
+			if collectionType == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": collectionType, "ep_status": 0,
+				"subject": map[string]any{"id": 100, "eps": 12},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v0/users/-/collections/"):
+			var body struct {
+				Type int `json:"type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postedType = body.Type
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/collection/"):
+			deletedPath = r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s.Cfg.BGM.APIBase = srv.URL
+
+	process := func() {
+		t.Helper()
+		if more, err := s.processOne(context.Background()); err != nil || !more {
+			t.Fatalf("processOne: more=%v err=%v", more, err)
+		}
+	}
+
+	// A finished show becomes 看过 even when favorited.
+	if err := s.Store.SetFavorite(u.ID, watchedShow.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	collectionType, postedType, deletedPath = 0, 0, ""
+	if err := s.EnqueueFavorite(u.ID, watchedShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if postedType != CollectionDone {
+		t.Fatalf("favorite completed show set type %d, want 看过(2)", postedType)
+	}
+
+	// Unfavoriting an unfinished title removes it from 在看.
+	collectionType, postedType, deletedPath = CollectionDoing, 0, ""
+	if err := s.EnqueueFavorite(u.ID, unfinishedShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if deletedPath != "/collection/200" {
+		t.Fatalf("unfavorite did not remove 在看: delete=%q type=%d", deletedPath, postedType)
+	}
+
+	// Unfavoriting a finished title moves it to 看过.
+	if err := s.Store.ClearFavoriteTree(u.ID, watchedShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	collectionType, postedType, deletedPath = CollectionDoing, 0, ""
+	if err := s.EnqueueFavorite(u.ID, watchedShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	process()
+	if postedType != CollectionDone {
+		t.Fatalf("unfavorite completed show set type %d, want 看过(2)", postedType)
 	}
 }
 

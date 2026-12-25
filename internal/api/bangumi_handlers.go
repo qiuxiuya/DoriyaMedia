@@ -79,6 +79,55 @@ func (s *Server) handleBangumiSettings(w http.ResponseWriter, r *http.Request, u
 	writeJSON(w, 200, st)
 }
 
+// bangumiAutoCompleteView reports the global auto-archive switches plus whether
+// the caller may change them. The switches live in the server config, so every
+// viewer can see their state, but only an administrator can edit them.
+func (s *Server) bangumiAutoCompleteView(user *models.User) map[string]any {
+	editable := user != nil && user.IsAdmin()
+	return map[string]any{
+		"anime_auto_complete":    s.Cfg.BGM.AnimeAutoComplete,
+		"movie_auto_complete":    s.Cfg.BGM.MovieAutoComplete,
+		"favorite_mark_watching": s.Cfg.BGM.FavoriteMarkWatching,
+		"editable":               editable,
+	}
+}
+
+func (s *Server) handleBangumiAutoComplete(w http.ResponseWriter, r *http.Request, user *models.User) {
+	writeJSON(w, 200, s.bangumiAutoCompleteView(user))
+}
+
+func (s *Server) handleBangumiAutoCompleteUpdate(w http.ResponseWriter, r *http.Request, user *models.User) {
+	var req struct {
+		AnimeAutoComplete    *bool `json:"anime_auto_complete"`
+		MovieAutoComplete    *bool `json:"movie_auto_complete"`
+		FavoriteMarkWatching *bool `json:"favorite_mark_watching"`
+	}
+	if err := readBody(r, &req); err != nil {
+		fail(w, 400, "请求格式错误")
+		return
+	}
+	if req.AnimeAutoComplete == nil && req.MovieAutoComplete == nil && req.FavoriteMarkWatching == nil {
+		fail(w, 400, "至少提供一个同步设置")
+		return
+	}
+	oldAnime, oldMovie, oldFavorite := s.Cfg.BGM.AnimeAutoComplete, s.Cfg.BGM.MovieAutoComplete, s.Cfg.BGM.FavoriteMarkWatching
+	if req.AnimeAutoComplete != nil {
+		s.Cfg.BGM.AnimeAutoComplete = *req.AnimeAutoComplete
+	}
+	if req.MovieAutoComplete != nil {
+		s.Cfg.BGM.MovieAutoComplete = *req.MovieAutoComplete
+	}
+	if req.FavoriteMarkWatching != nil {
+		s.Cfg.BGM.FavoriteMarkWatching = *req.FavoriteMarkWatching
+	}
+	if err := s.Cfg.Save(s.configFile()); err != nil {
+		s.Cfg.BGM.AnimeAutoComplete, s.Cfg.BGM.MovieAutoComplete, s.Cfg.BGM.FavoriteMarkWatching = oldAnime, oldMovie, oldFavorite
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, s.bangumiAutoCompleteView(user))
+}
+
 func (s *Server) handleBangumiBackfill(w http.ResponseWriter, r *http.Request, user *models.User) {
 	n, err := s.BangumiSync.Backfill(user.ID)
 	if err != nil {
@@ -106,7 +155,7 @@ func (s *Server) handleBangumiCollections(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if errors.Is(err, bangumi.ErrCollectionsReconnect) {
-			fail(w, 401, "Bangumi 令牌已失效，请在账号设置中重新连接 Bangumi")
+			fail(w, 401, "Bangumi 令牌已失效，请在追番设置中重新连接 Bangumi")
 			return
 		}
 		if errors.Is(err, bangumi.ErrCollectionsUpstream) {

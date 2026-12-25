@@ -24,9 +24,12 @@ const original = computed(() => {
 })
 const year = computed(() => String(props.item.date || '').slice(0, 4))
 const local = computed(() => Number(props.item.local_item_id) > 0)
-const target = computed(() => local.value
-  ? `/item/${props.item.local_item_id}`
-  : `https://bgm.tv/subject/${props.item.subject_id}`)
+const localType = computed(() => props.item.local_item_type || '')
+const target = computed(() => {
+  if (!local.value) return `https://bgm.tv/subject/${props.item.subject_id}`
+  const id = props.item.local_item_id
+  return localType.value === 'season' ? `/season/${id}` : `/item/${id}`
+})
 const tag = computed(() => local.value ? RouterLink : 'a')
 const linkAttrs = computed(() => local.value
   ? { to: target.value }

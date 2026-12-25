@@ -234,7 +234,9 @@ type BGMTV struct {
 	// MovieAutoComplete marks a completed film as 看过 (rather than leaving it
 	// at 在看). A movie has no episode cells, so this is its completion action.
 	MovieAutoComplete bool `json:"movie_auto_complete"`
-	// FavoriteMarkWatching mirrors a local favorite onto Bangumi as 在看. On by
+	// FavoriteMarkWatching mirrors local favorite changes onto Bangumi: a
+	// favorited unfinished title goes to 在看, an unfavorited unfinished title is
+	// removed from 在看, and a finished title becomes 看过 in either case. On by
 	// default; turning it off leaves local favorites purely local.
 	FavoriteMarkWatching bool `json:"favorite_mark_watching"`
 }
