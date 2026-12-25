@@ -336,6 +336,32 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request, user *m
 		if req.BGM.Proxy != nil && strings.TrimSpace(*req.BGM.Proxy) != "" {
 			s.Cfg.BGM.Proxy = strings.TrimSpace(*req.BGM.Proxy)
 		}
+		if req.BGM.RateLimit != nil && *req.BGM.RateLimit > 0 {
+			rate := *req.BGM.RateLimit
+			if rate < 0.1 {
+				rate = 0.1
+			}
+			if rate > 10 {
+				rate = 10
+			}
+			s.Cfg.BGM.RateLimit = rate
+		}
+		if req.BGM.RateBurst != nil && *req.BGM.RateBurst > 0 {
+			burst := *req.BGM.RateBurst
+			if burst > 20 {
+				burst = 20
+			}
+			s.Cfg.BGM.RateBurst = burst
+		}
+		if req.BGM.AnimeAutoComplete != nil {
+			s.Cfg.BGM.AnimeAutoComplete = *req.BGM.AnimeAutoComplete
+		}
+		if req.BGM.MovieAutoComplete != nil {
+			s.Cfg.BGM.MovieAutoComplete = *req.BGM.MovieAutoComplete
+		}
+		if req.BGM.FavoriteMarkWatching != nil {
+			s.Cfg.BGM.FavoriteMarkWatching = *req.BGM.FavoriteMarkWatching
+		}
 	}
 	if req.Playback != nil {
 		if req.Playback.ForceMode != "" {
@@ -487,6 +513,15 @@ type configBGM = struct {
 	APIBase  string  `json:"api_base"`
 	UseProxy *bool   `json:"use_proxy"`
 	Proxy    *string `json:"proxy"`
+	// RateLimit / RateBurst share one process-wide Bangumi request budget.
+	RateLimit *float64 `json:"rate_limit"`
+	RateBurst *int     `json:"rate_burst"`
+	// AnimeAutoComplete archives a series as 看过 once all main episodes are
+	// watched; MovieAutoComplete archives a completed film as 看过.
+	AnimeAutoComplete *bool `json:"anime_auto_complete"`
+	MovieAutoComplete *bool `json:"movie_auto_complete"`
+	// FavoriteMarkWatching mirrors a local favorite onto Bangumi as 在看.
+	FavoriteMarkWatching *bool `json:"favorite_mark_watching"`
 }
 
 type configPlayback = struct {

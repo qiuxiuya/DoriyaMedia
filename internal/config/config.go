@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -217,6 +218,25 @@ type BGMTV struct {
 	// mainland China, so a local proxy is usually the only way to reach it.
 	UseProxy bool   `json:"use_proxy"`
 	Proxy    string `json:"proxy"`
+
+	// RateLimit is the process-wide request budget for api.bgm.tv, in requests
+	// per second, and RateBurst is the token bucket's burst. The official API
+	// limits aggressively (429 with a long cooldown), and metadata scraping,
+	// progress sync and cover downloads all share the same IP. Defaults: 1/s,
+	// burst 3, matching the conservative practice of other Bangumi clients.
+	RateLimit float64 `json:"rate_limit"`
+	RateBurst int     `json:"rate_burst"`
+
+	// AnimeAutoComplete marks a subject as 看过 once every main episode has been
+	// watched. Default off so the user can still mark completion and write a
+	// comment themselves; when off, only episode cells are marked.
+	AnimeAutoComplete bool `json:"anime_auto_complete"`
+	// MovieAutoComplete marks a completed film as 看过 (rather than leaving it
+	// at 在看). A movie has no episode cells, so this is its completion action.
+	MovieAutoComplete bool `json:"movie_auto_complete"`
+	// FavoriteMarkWatching mirrors a local favorite onto Bangumi as 在看. On by
+	// default; turning it off leaves local favorites purely local.
+	FavoriteMarkWatching bool `json:"favorite_mark_watching"`
 }
 
 type Playback struct {
@@ -413,9 +433,14 @@ func Defaults() *Config {
 			Proxy:    DefaultTMDBProxy,
 		},
 		BGM: BGMTV{
-			APIBase:  "https://api.bgm.tv",
-			UseProxy: true,
-			Proxy:    DefaultTMDBProxy,
+			APIBase:              "https://api.bgm.tv",
+			UseProxy:             true,
+			Proxy:                DefaultTMDBProxy,
+			RateLimit:            1,
+			RateBurst:            3,
+			AnimeAutoComplete:    false,
+			MovieAutoComplete:    true,
+			FavoriteMarkWatching: true,
 		},
 		Playback: Playback{
 			ForceMode:           "auto",
@@ -506,6 +531,18 @@ func (c *Config) normalize() {
 	c.BGM.APIBase = strings.TrimRight(strings.TrimSpace(c.BGM.APIBase), "/")
 	if c.BGM.Proxy == "" {
 		c.BGM.Proxy = DefaultTMDBProxy
+	}
+	if c.BGM.RateLimit <= 0 || math.IsNaN(c.BGM.RateLimit) || math.IsInf(c.BGM.RateLimit, 0) {
+		c.BGM.RateLimit = 1
+	}
+	if c.BGM.RateLimit > 10 {
+		c.BGM.RateLimit = 10
+	}
+	if c.BGM.RateBurst <= 0 {
+		c.BGM.RateBurst = 3
+	}
+	if c.BGM.RateBurst > 20 {
+		c.BGM.RateBurst = 20
 	}
 	if c.Playback.ForceMode == "" {
 		c.Playback.ForceMode = "auto"

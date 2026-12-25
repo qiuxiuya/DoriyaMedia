@@ -1731,6 +1731,35 @@ const anyScanning = computed(() => (scanStates.value || []).some((s) => s.runnin
                 <label>API 地址(可填镜像/反代)</label>
                 <input v-model="cfg.bgm.api_base" placeholder="https://api.bgm.tv" />
               </div>
+              <div class="field">
+                <label>全局限速(请求/秒)</label>
+                <input v-model.number="cfg.bgm.rate_limit" type="number" min="0.1" max="10" step="0.1" />
+                <span class="hint">刮削、追番同步与封面共用这一额度,默认 1。</span>
+              </div>
+              <div class="field">
+                <label>限速突发数</label>
+                <input v-model.number="cfg.bgm.rate_burst" type="number" min="1" max="20" step="1" />
+                <span class="hint">令牌桶容量,默认 3。</span>
+              </div>
+              <div class="field wide">
+                <label>收藏同步</label>
+                <label class="check-line">
+                  <input type="checkbox" v-model="cfg.bgm.favorite_mark_watching" />
+                  在 DoriyaMedia 收藏番剧/电影时,同步把 Bangumi 条目标记为「在看」
+                </label>
+                <span class="hint">关闭后本地收藏只保存在 DoriyaMedia,不会修改 Bangumi 收藏状态。</span>
+              </div>
+              <div class="field wide">
+                <label>自动归档为「看过」</label>
+                <label class="check-line">
+                  <input type="checkbox" v-model="cfg.bgm.anime_auto_complete" />
+                  番剧全部正片看完后,自动把条目收藏改为看过
+                </label>
+                <label class="check-line">
+                  <input type="checkbox" v-model="cfg.bgm.movie_auto_complete" />
+                  剧场版看完后,自动把条目收藏改为看过
+                </label>
+              </div>
               <div class="field wide">
                 <label>网络代理</label>
                 <label class="check-line">

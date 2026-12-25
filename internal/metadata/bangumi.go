@@ -26,6 +26,10 @@ type BangumiClient struct {
 	Token   string
 	APIBase string
 	client  *http.Client
+	// ImageHTTP is the plain proxied client used for cover downloads. API
+	// requests go through the shared limiter; artwork must not spend that
+	// budget or a poster wall waits a second per picture.
+	ImageHTTP *http.Client
 
 	// NoAuthFallback reports that the last call succeeded only after dropping a
 	// rejected token (public endpoints need none).
@@ -109,9 +113,21 @@ type bgmEpisode struct {
 	Duration string  `json:"duration"`
 }
 
+// bgmRelation is one edge returned by /v0/subjects/{id}/subjects. The relation
+// field is a Chinese label (续集 / 前传 / 总集篇 …), and type is the related
+// subject's subject type.
+type bgmRelation struct {
+	ID       int    `json:"id"`
+	Type     int    `json:"type"`
+	Name     string `json:"name"`
+	NameCN   string `json:"name_cn"`
+	Relation string `json:"relation"`
+}
+
 // BgmSubject is the metadata DoriyaMedia stores from Bangumi.
 type BgmSubject struct {
 	ID         int
+	Type       int
 	Name       string // 原名(通常日文)
 	NameCN     string // 中文名
 	Year       int
@@ -128,7 +144,10 @@ type BgmSubject struct {
 // BgmEpisodeMeta is per-episode metadata (Chinese + original title, air date).
 type BgmEpisodeMeta struct {
 	ID       int
-	Number   int
+	Number   int    // ep when present, otherwise sort (kept for callers that only need one number)
+	Ep       int    // Bangumi's ep field; resets to 1 at a season boundary in one subject
+	Sort     int    // Bangumi's sort field; often global ordering across seasons
+	Kind     int    // episode type (0 = main story, 1 = SP, …)
 	Title    string // 中文优先
 	Original string
 	AirDate  string
@@ -303,6 +322,7 @@ func convertSubject(s bgmSubject) BgmSubject {
 	}
 	return BgmSubject{
 		ID:         s.ID,
+		Type:       s.Type,
 		Name:       s.Name,
 		NameCN:     s.NameCN,
 		Year:       year4(date),
@@ -352,9 +372,11 @@ func (c *BangumiClient) Episodes(ctx context.Context, subjectID int) ([]BgmEpiso
 	}
 	out := make([]BgmEpisodeMeta, 0, len(all))
 	for _, e := range all {
-		num := int(e.Ep)
+		ep := int(e.Ep)
+		sort := int(e.Sort)
+		num := ep
 		if num == 0 {
-			num = int(e.Sort)
+			num = sort
 		}
 		if num <= 0 {
 			continue
@@ -362,10 +384,29 @@ func (c *BangumiClient) Episodes(ctx context.Context, subjectID int) ([]BgmEpiso
 		out = append(out, BgmEpisodeMeta{
 			ID:       e.ID,
 			Number:   num,
+			Ep:       ep,
+			Sort:     sort,
+			Kind:     e.Type,
 			Title:    orDefaultStr(e.NameCN, e.Name),
 			Original: e.Name,
 			AirDate:  e.Airdate,
 		})
+	}
+	return out, nil
+}
+
+// Related returns the subjects linked to one Bangumi entry. The API labels the
+// edge as Chinese relation text ("续集", "前传", …) and includes the related
+// subject's type, which lets callers walk a franchise's seasons without
+// fetching each subject's full detail.
+func (c *BangumiClient) Related(ctx context.Context, subjectID int) ([]bgmRelation, error) {
+	if subjectID <= 0 {
+		return nil, fmt.Errorf("bgm: 条目 ID 无效")
+	}
+	u := fmt.Sprintf("%s/v0/subjects/%d/subjects", c.APIBase, subjectID)
+	var out []bgmRelation
+	if err := c.do(ctx, "GET", u, nil, &out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -385,7 +426,11 @@ func (c *BangumiClient) DownloadImage(ctx context.Context, rawURL string) ([]byt
 		return nil, err
 	}
 	req.Header.Set("User-Agent", bgmUserAgent)
-	resp, err := c.client.Do(req)
+	client := c.client
+	if c.ImageHTTP != nil {
+		client = c.ImageHTTP
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

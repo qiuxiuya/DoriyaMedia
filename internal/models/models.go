@@ -262,17 +262,31 @@ type BangumiAccount struct {
 	LastError   string     `json:"last_error,omitempty"`
 }
 
+// Bangumi job target kinds.
+const (
+	BangumiTargetEpisode  = "episode"
+	BangumiTargetMovie    = "movie"
+	BangumiTargetFavorite = "favorite"
+)
+
 // BangumiSyncJob is one completed local file waiting to be marked as watched
 // on Bangumi. It lives in the database so a restart or an outage can resume it.
 type BangumiSyncJob struct {
-	ID        int64 `json:"id"`
-	UserID    int64 `json:"user_id"`
-	FileID    int64 `json:"file_id"`
-	SubjectID int   `json:"subject_id"`
-	EpisodeID int   `json:"episode_id"`
+	ID        int64  `json:"id"`
+	UserID    int64  `json:"user_id"`
+	FileID    int64  `json:"file_id"`
+	Target    string `json:"target"` // episode | movie
+	SubjectID int    `json:"subject_id"`
+	EpisodeID int    `json:"episode_id"`
 	// EpisodeNumber is the local episode number captured at enqueue time. The
 	// worker resolves the Bangumi chapter after the progress response returns.
-	EpisodeNumber int       `json:"-"`
+	EpisodeNumber int `json:"-"`
+	// SeasonNumber is the media library's season number. SeasonHops is how many
+	// Sequel edges separate SubjectID from the target season: 0 when the season
+	// already has its own Bangumi subject, otherwise season-1 so the worker can
+	// walk the entry's sequel chain.
+	SeasonNumber  int       `json:"-"`
+	SeasonHops    int       `json:"-"`
 	AccountGen    int64     `json:"-"`
 	Status        string    `json:"status"`
 	Attempts      int       `json:"attempts"`

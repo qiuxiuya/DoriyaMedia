@@ -45,6 +45,10 @@ type Manager struct {
 	// seasons of one show entering the identify pass together share a single
 	// answer instead of asking Bangumi once each.
 	bgmFetch map[int]*bgmEpisodesCall
+	// bgmRelCache keeps the sequel/prequel edges used for season resolution.
+	// Relations change rarely, and a season walk would otherwise re-fetch the
+	// same edge for every episode.
+	bgmRelCache map[int][]bgmRelation
 
 	// seasonMu guards the TMDB season data. Two things are cached here: each
 	// season's episode count (converting a release's whole-run episode number
@@ -244,25 +248,44 @@ func (m *Manager) tmdb() *TMDBClient {
 	return NewTMDBClient(c.APIKey, c.Language, c.APIBase, c.ImgBase, m.httpClient(30*time.Second))
 }
 
-// bgmHTTPClient routes Bangumi traffic through its own proxy setting (api.bgm.tv
-// is DNS-poisoned for many mainland users), falling back to a direct client.
-func (m *Manager) bgmHTTPClient(timeout time.Duration) *http.Client {
+// bgmProxyAddr resolves the configured Bangumi proxy, falling back to direct
+// when the address cannot be used. Shared by API and artwork clients.
+func (m *Manager) bgmProxyAddr(timeout time.Duration) string {
 	c := m.Cfg.BGM
 	if !c.UseProxy {
-		client, _ := HTTPClientFor("", timeout)
-		return client
+		return ""
 	}
-	client, err := HTTPClientFor(c.Proxy, timeout)
-	if err != nil {
+	if _, err := HTTPClientFor(c.Proxy, timeout); err != nil {
 		log.Printf("Bangumi 代理配置无效(%v),本次直连", err)
-		client, _ = HTTPClientFor("", timeout)
+		return ""
+	}
+	return c.Proxy
+}
+
+// bgmHTTPClient routes Bangumi API traffic through its own proxy setting and
+// the process-wide limiter, so scraping and progress sync cannot collectively
+// burst past the API's budget.
+func (m *Manager) bgmHTTPClient(timeout time.Duration) *http.Client {
+	c := m.Cfg.BGM
+	return NewBGMHTTPClient(m.bgmProxyAddr(timeout), timeout, c.RateLimit, c.RateBurst)
+}
+
+// bgmImageHTTPClient is the plain proxied client for cover artwork. Artwork
+// lives on lain.bgm.tv and is cached; spending the API request budget on a
+// poster wall would make a scan wait one second per picture.
+func (m *Manager) bgmImageHTTPClient(timeout time.Duration) *http.Client {
+	client, err := HTTPClientFor(m.bgmProxyAddr(timeout), timeout)
+	if err != nil || client == nil {
+		return &http.Client{Timeout: timeout}
 	}
 	return client
 }
 
 func (m *Manager) bgm() *BangumiClient {
 	c := m.Cfg.BGM
-	return NewBangumiClient(c.Token, c.APIBase, m.bgmHTTPClient(60*time.Second))
+	client := NewBangumiClient(c.Token, c.APIBase, m.bgmHTTPClient(60*time.Second))
+	client.ImageHTTP = m.bgmImageHTTPClient(20 * time.Second)
+	return client
 }
 
 // BangumiEpisodes exposes the cached subject episode list to features outside
@@ -687,6 +710,17 @@ func (m *Manager) EnrichFiles(lib *models.Library, files []models.MediaFile, rep
 	if ctx.Err() != nil {
 		return
 	}
+	// A season's own Bangumi subject must be known before its episodes are
+	// enriched, for the same reason the full-library pass identifies seasons
+	// after shows.
+	for _, season := range seasonByID {
+		if season == nil || season.ParentID == nil {
+			continue
+		}
+		if show := showByID[*season.ParentID]; show != nil {
+			m.ensureSeasonBGM(ctx, show, season)
+		}
+	}
 	_ = forEach(ctx, len(targets), workers, func(i int) error {
 		if ctx.Err() != nil {
 			return nil
@@ -791,6 +825,10 @@ func (m *Manager) enrichSeries(ctx context.Context, drv source.Driver, lib *mode
 		if ctx.Err() != nil {
 			return nil
 		}
+		// Identify the season's own Bangumi subject before its episodes, so a
+		// separate second-season entry is not scraped from the show's first
+		// season subject.
+		m.ensureSeasonBGM(ctx, &w.show, &w.season)
 		for k := range w.kids {
 			if ctx.Err() != nil {
 				return nil
@@ -811,6 +849,7 @@ func (m *Manager) enrichMovie(ctx context.Context, drv source.Driver, lib *model
 	// write the file again instead of leaving the movie on a placeholder forever.
 	m.restoreArtwork(ctx, lib, it)
 	if it.TMDBID != 0 && it.PosterPath != "" && it.Overview != "" {
+		m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 		return
 	}
 	if len(files) == 0 {
@@ -824,10 +863,12 @@ func (m *Manager) enrichMovie(ctx context.Context, drv source.Driver, lib *model
 		switch p {
 		case "nfo":
 			if m.tryMovieNFO(ctx, drv, it, &files[0]) {
+				m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 				return
 			}
 		case "tmdb":
 			if m.tryMovieTMDB(ctx, it, it.Name, it.Year) {
+				m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 				return
 			}
 		case "bgm":
@@ -843,6 +884,7 @@ func (m *Manager) enrichShow(ctx context.Context, drv source.Driver, lib *models
 	// below can return early.
 	m.restoreArtwork(ctx, lib, show)
 	if show.TMDBID != 0 && show.PosterPath != "" && show.Overview != "" {
+		m.fillShowBGMIDIfEnabled(ctx, lib, show)
 		return
 	}
 	var filePath string
@@ -863,10 +905,12 @@ func (m *Manager) enrichShow(ctx context.Context, drv source.Driver, lib *models
 		switch p {
 		case "nfo":
 			if haveFile && m.tryShowNFO(ctx, drv, show, filePath, epSource) {
+				m.fillShowBGMIDIfEnabled(ctx, lib, show)
 				return
 			}
 		case "tmdb":
 			if m.tryShowTMDB(ctx, show, show.Name, 0) {
+				m.fillShowBGMIDIfEnabled(ctx, lib, show)
 				return
 			}
 		case "bgm":
@@ -929,7 +973,7 @@ func (m *Manager) enrichEpisode(ctx context.Context, drv source.Driver, lib *mod
 		case "nfo":
 			hit = m.tryEpisodeNFO(ctx, drv, ep, &files[0])
 		case "bgm":
-			hit = m.tryEpisodeBGM(ctx, ep, show)
+			hit = m.tryEpisodeBGM(ctx, ep, show, season)
 		}
 		// A restore is not done until the picture is back: a provider that named
 		// the episode but had no still of its own is not the end of the pass.
@@ -1262,6 +1306,7 @@ func (m *Manager) RefreshItem(itemID int64, tmdbID int) (refreshErr error) {
 			switch p {
 			case "nfo":
 				if m.tryMovieNFO(ctx, drv, it, f) {
+					m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 					return nil
 				}
 			case "bgm":
@@ -1270,10 +1315,12 @@ func (m *Manager) RefreshItem(itemID int64, tmdbID int) (refreshErr error) {
 				}
 			case "tmdb":
 				if m.tryMovieTMDB(ctx, it, it.Name, it.Year) {
+					m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 					return nil
 				}
 			}
 		}
+		m.fillMovieBGMIDIfEnabled(ctx, lib, it)
 		return nil
 	case "show":
 		if tmdbID > 0 {
@@ -1294,6 +1341,7 @@ func (m *Manager) RefreshItem(itemID int64, tmdbID int) (refreshErr error) {
 			case "nfo":
 				// A sidecar lives beside a file, so skip it when there is none.
 				if ok && m.tryShowNFO(ctx, drv, it, filePath, epSource) {
+					m.fillShowBGMIDIfEnabled(ctx, lib, it)
 					return nil
 				}
 			case "bgm":
@@ -1302,10 +1350,12 @@ func (m *Manager) RefreshItem(itemID int64, tmdbID int) (refreshErr error) {
 				}
 			case "tmdb":
 				if m.tryShowTMDB(ctx, it, it.Name, 0) {
+					m.fillShowBGMIDIfEnabled(ctx, lib, it)
 					return nil
 				}
 			}
 		}
+		m.fillShowBGMIDIfEnabled(ctx, lib, it)
 		return nil
 	default:
 		return fmt.Errorf("该类型不支持手动识别")
@@ -1324,6 +1374,9 @@ func (m *Manager) RefreshItemByBGM(itemID int64, bgmID int) (refreshErr error) {
 	sub, err := m.bgm().Subject(ctx, bgmID)
 	if err != nil {
 		return err
+	}
+	if sub.Type != 0 && sub.Type != BgmTypeAnime && sub.Type != BgmTypeReal {
+		return fmt.Errorf("Bangumi 条目 #%d 类型为 %d，仅支持动画/三次元", bgmID, sub.Type)
 	}
 	return m.applyBGM(ctx, it, sub)
 }
@@ -1720,7 +1773,10 @@ func (m *Manager) tryMovieBGM(ctx context.Context, it *models.Item, query string
 }
 
 func (m *Manager) tryShowBGM(ctx context.Context, show *models.Item, query string, year int) bool {
-	sub, err := m.searchBGM(ctx, query, year)
+	// Shows are the first season by convention. Season-aware matching keeps a
+	// sequel entry that happens to be returned first from being applied to the
+	// whole show.
+	sub, err := m.searchBGMForSeason(ctx, query, year, 1)
 	if err != nil || sub == nil {
 		return false
 	}
@@ -1996,33 +2052,68 @@ func (m *Manager) applyBGM(ctx context.Context, it *models.Item, sub *BgmSubject
 }
 
 // tryEpisodeBGM fills the episode number's Chinese title and air date from the
-// show's Bangumi subject (cached per run, so one fetch serves every episode).
-func (m *Manager) tryEpisodeBGM(ctx context.Context, ep *models.Item, show *models.Item) bool {
+// season's Bangumi subject when it has one, otherwise from the show's subject
+// (cached per run, so one fetch serves every episode).
+func (m *Manager) tryEpisodeBGM(ctx context.Context, ep *models.Item, show, season *models.Item) bool {
+	subjectID := 0
+	preferEp := false
 	num := ep.SourceEpisode
 	if num <= 0 {
 		num = ep.Episode
 	}
-	if show == nil || show.BGMID == 0 || num <= 0 {
+	if season != nil && season.BGMID > 0 {
+		// A season's own subject numbers its episodes from 1.
+		subjectID = season.BGMID
+		preferEp = true
+		if ep.Episode > 0 {
+			num = ep.Episode
+		}
+	} else if show != nil && show.BGMID > 0 {
+		subjectID = show.BGMID
+		if season != nil && season.Season > 1 && ep.Episode > 0 {
+			// The show-level subject may span several seasons in one entry; use
+			// the season's own number when segmenting it.
+			num = ep.Episode
+		}
+	}
+	if subjectID == 0 || num <= 0 {
 		return false
 	}
-	eps, err := m.bgmEpisodes(ctx, show.BGMID)
+	eps, err := m.bgmEpisodes(ctx, subjectID)
 	if err != nil || len(eps) == 0 {
 		return false
 	}
-	for _, e := range eps {
-		if e.Number != num {
-			continue
+	var picked *BgmEpisodeMeta
+	if !preferEp && season != nil && season.Season > 1 {
+		if id := findEpisodeInSubject(eps, num, season.Season); id > 0 {
+			for i := range eps {
+				if eps[i].ID == id {
+					picked = &eps[i]
+					break
+				}
+			}
 		}
-		if t := strings.TrimSpace(e.Title); t != "" {
-			ep.Name = t
-		}
-		if e.AirDate != "" {
-			ep.AirDate = e.AirDate
-		}
-		_ = m.Store.UpdateItemMeta(ep)
-		return true
 	}
-	return false
+	if picked == nil {
+		// For a later season whose subject is not known separately, matching
+		// its episode number against the show-level subject could silently take
+		// season 1's title. Leave the title alone instead.
+		if season != nil && season.Season > 1 && !preferEp {
+			return false
+		}
+		picked = matchEpisodeMeta(eps, num, preferEp)
+	}
+	if picked == nil {
+		return false
+	}
+	if t := strings.TrimSpace(picked.Title); t != "" {
+		ep.Name = t
+	}
+	if picked.AirDate != "" {
+		ep.AirDate = picked.AirDate
+	}
+	_ = m.Store.UpdateItemMeta(ep)
+	return true
 }
 
 func (m *Manager) saveBGMImage(ctx context.Context, itemID int64, kind, rawURL string) string {

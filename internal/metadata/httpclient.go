@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"doriyamedia/internal/bgmlimit"
+
 	"golang.org/x/net/proxy"
 )
 
@@ -98,6 +100,28 @@ func HTTPClientFor(proxyURL string, timeout time.Duration) (*http.Client, error)
 	c := &http.Client{Timeout: timeout, Transport: transport}
 	clientCache[key] = c
 	return c, nil
+}
+
+// NewBGMHTTPClient returns a Bangumi HTTP client whose transport shares the
+// process-wide rate limiter. The base client is copied rather than mutated:
+// HTTPClientFor caches clients by proxy/timeout and the same instance is also
+// used for TMDB, so wrapping it in place would apply Bangumi's budget to TMDB
+// traffic as well.
+func NewBGMHTTPClient(proxyURL string, timeout time.Duration, rate float64, burst int) *http.Client {
+	if rate <= 0 {
+		rate = bgmlimit.DefaultRate
+	}
+	if burst <= 0 {
+		burst = bgmlimit.DefaultBurst
+	}
+	bgmlimit.Configure(rate, burst)
+	base, err := HTTPClientFor(proxyURL, timeout)
+	if err != nil || base == nil {
+		base = &http.Client{Timeout: timeout}
+	}
+	client := *base
+	client.Transport = bgmlimit.NewTransport(base.Transport)
+	return &client
 }
 
 // CheckProxyReachable dials the proxy endpoint itself so a missing proxy

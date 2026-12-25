@@ -31,6 +31,38 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("Bangumi API HTTP %d: %s", e.Status, truncate(body, 180))
 }
 
+// Bangumi collection states returned in collection.type.
+const (
+	CollectionWish   = 1 // 想看
+	CollectionDone   = 2 // 看过
+	CollectionDoing  = 3 // 在看
+	CollectionOnHold = 4 // 搁置
+	CollectionDrop   = 5 // 抛弃
+)
+
+// SubjectCollection is the viewer's state for one subject. The embedded
+// subject carries the total episode count needed to decide when a series is
+// finished; ep_status is how many main episodes the viewer has marked.
+type SubjectCollection struct {
+	Type     int `json:"type"`
+	EpStatus int `json:"ep_status"`
+	Subject  struct {
+		ID    int `json:"id"`
+		Eps   int `json:"eps"`
+		Total int `json:"total_episodes"`
+	} `json:"subject"`
+}
+
+func (s *SubjectCollection) TotalEpisodes() int {
+	if s == nil {
+		return 0
+	}
+	if s.Subject.Eps > 0 {
+		return s.Subject.Eps
+	}
+	return s.Subject.Total
+}
+
 // Client is a Bangumi v0 client scoped to one viewer's personal access token.
 // Unlike the metadata client it never retries anonymously: every call here is
 // either an identity check or a write to that viewer's collection.
@@ -160,6 +192,42 @@ func (c *Client) Collections(ctx context.Context, username string, collectionTyp
 		page.Data = []UserCollection{}
 	}
 	return &page, nil
+}
+
+// SubjectCollection reads the viewer's collection state for one subject. A
+// missing collection is a valid state, reported as (nil, nil), so callers can
+// create it instead of treating 404 as an error.
+func (c *Client) SubjectCollection(ctx context.Context, username string, subjectID int) (*SubjectCollection, error) {
+	if subjectID <= 0 {
+		return nil, fmt.Errorf("Bangumi 条目 ID 无效")
+	}
+	path := "/v0/users/" + url.PathEscape(strings.TrimSpace(username)) +
+		"/collections/" + strconv.Itoa(subjectID)
+	var out SubjectCollection
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	if err == nil {
+		return &out, nil
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+		return nil, nil
+	}
+	return nil, err
+}
+
+// SetCollectionType sets the viewer's state for a subject (creating the
+// collection when absent). Bangumi uses one POST endpoint for both.
+func (c *Client) SetCollectionType(ctx context.Context, subjectID, collectionType int) error {
+	if subjectID <= 0 {
+		return fmt.Errorf("Bangumi 条目 ID 无效")
+	}
+	switch collectionType {
+	case CollectionWish, CollectionDone, CollectionDoing, CollectionOnHold, CollectionDrop:
+	default:
+		return fmt.Errorf("Bangumi 收藏状态无效: %d", collectionType)
+	}
+	body, _ := json.Marshal(map[string]any{"type": collectionType})
+	return c.do(ctx, http.MethodPost, fmt.Sprintf("/v0/users/-/collections/%d", subjectID), body, nil)
 }
 
 // HasCollection checks the viewer's collection before creating one. If the

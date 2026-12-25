@@ -3,9 +3,19 @@ package api
 import (
 	"doriyamedia/internal/models"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 )
+
+func (s *Server) enqueueBangumiFavorite(u *models.User, itemID int64) {
+	if s.BangumiSync == nil {
+		return
+	}
+	if err := s.BangumiSync.EnqueueFavorite(u.ID, itemID); err != nil {
+		log.Printf("Bangumi 收藏同步入队失败(user=%d item=%d): %v", u.ID, itemID, err)
+	}
+}
 
 func (s *Server) embyFavorite(w http.ResponseWriter, r *http.Request, u *models.User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -30,6 +40,9 @@ func (s *Server) embyFavorite(w http.ResponseWriter, r *http.Request, u *models.
 	if err != nil {
 		fail(w, 500, "Cannot update favorite state")
 		return
+	}
+	if r.Method != http.MethodDelete {
+		s.enqueueBangumiFavorite(u, s.favoriteTitle(item).ID)
 	}
 	writeJSON(w, 200, s.embyItem(item, u, r)["UserData"])
 }
@@ -147,6 +160,7 @@ func (s *Server) handleFavoriteItem(w http.ResponseWriter, r *http.Request, u *m
 			fail(w, 500, "Cannot update favorite state")
 			return
 		}
+		s.enqueueBangumiFavorite(u, target.ID)
 	} else if err := s.Store.ClearFavoriteTree(u.ID, target.ID); err != nil {
 		fail(w, 500, "Cannot update favorite state")
 		return

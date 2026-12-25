@@ -194,14 +194,7 @@ func TestBGM(ctx context.Context, saved config.BGMTV, token, apiBase, keyword, p
 		return res
 	}
 
-	client, err := HTTPClientFor(proxyAddr, 25*time.Second)
-	if err != nil {
-		res.Message = err.Error()
-		return res
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 25 * time.Second}
-	}
+	client := NewBGMHTTPClient(proxyAddr, 25*time.Second, saved.RateLimit, saved.RateBurst)
 
 	b := NewBangumiClient(token, apiBase, client)
 	start := time.Now()

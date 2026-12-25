@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"doriyamedia/internal/bgmlimit"
 	"doriyamedia/internal/config"
 	"doriyamedia/internal/db"
 	"doriyamedia/internal/metadata"
@@ -65,7 +66,7 @@ func NewService(store *db.Store, meta *metadata.Manager, cfg *config.Config) *Se
 		stop: make(chan struct{}),
 	}
 	s.clientFor = func(token string) *Client {
-		return NewClient(token, cfg.BGM.APIBase, bgmHTTPClient(cfg, bgmAPITimeout))
+		return NewClient(token, cfg.BGM.APIBase, bgmAPIHTTPClient(cfg, bgmAPITimeout))
 	}
 	s.coverClient = func() *http.Client {
 		return bgmHTTPClient(cfg, 20*time.Second)
@@ -73,6 +74,26 @@ func NewService(store *db.Store, meta *metadata.Manager, cfg *config.Config) *Se
 	return s
 }
 
+// bgmAPIHTTPClient returns a client whose transport shares the process-wide
+// Bangumi limiter with metadata scraping. Every write the sync worker makes
+// competes for the same API budget as a scan, so the limiter has to be global
+// rather than per service.
+func bgmAPIHTTPClient(cfg *config.Config, timeout time.Duration) *http.Client {
+	c := cfg.BGM
+	proxyAddr := ""
+	if c.UseProxy {
+		proxyAddr = c.Proxy
+		if _, err := metadata.HTTPClientFor(proxyAddr, timeout); err != nil {
+			log.Printf("Bangumi 同步代理配置无效(%v),本次直连", err)
+			proxyAddr = ""
+		}
+	}
+	return metadata.NewBGMHTTPClient(proxyAddr, timeout, c.RateLimit, c.RateBurst)
+}
+
+// bgmHTTPClient is the plain proxied client used for cover images. Covers are
+// served from lain.bgm.tv and cached on disk; they must not spend the API
+// request budget a poster wall would otherwise starve.
 func bgmHTTPClient(cfg *config.Config, timeout time.Duration) *http.Client {
 	c := cfg.BGM
 	if !c.UseProxy {
@@ -208,6 +229,13 @@ func (s *Service) Connect(ctx context.Context, userID int64, token string) (*mod
 }
 
 func friendlyAuthError(err error) error {
+	var retry *bgmlimit.RetryError
+	if errors.As(err, &retry) {
+		if errors.Is(err, bgmlimit.ErrCooldown) {
+			return fmt.Errorf("Bangumi 请求频率受限,请稍后再试")
+		}
+		return fmt.Errorf("Bangumi 服务暂时不可达,请检查网络或 BGM 代理设置")
+	}
 	var ae *APIError
 	if errors.As(err, &ae) {
 		switch ae.Status {
@@ -288,7 +316,58 @@ func (s *Service) EnqueueWatched(userID, fileID int64) error {
 		}
 		return err
 	}
-	if err := s.Store.EnqueueBangumiSync(userID, fileID, target.SubjectID, target.EpisodeNumber, time.Now()); err != nil {
+	if err := s.Store.EnqueueBangumiSync(userID, fileID, target.Target, target.SubjectID,
+		target.EpisodeNumber, target.SeasonNumber, target.SeasonHops, time.Now()); err != nil {
+		return err
+	}
+	s.Wake()
+	return nil
+}
+
+// EnqueueFavorite pushes a local favorite's title to Bangumi as 在看. It uses
+// the same durable queue as episode writes so the favorite button never waits
+// on api.bgm.tv. A show/movie without a Bangumi subject, without a connected
+// account, or without an identifiable file is a silent no-op.
+func (s *Service) EnqueueFavorite(userID, itemID int64) error {
+	if s.Cfg != nil && !s.Cfg.BGM.FavoriteMarkWatching {
+		return nil
+	}
+	a, err := s.Store.BangumiAccountByUser(userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !a.SyncEnabled {
+		return nil
+	}
+	it, err := s.Store.ItemByID(itemID)
+	if err != nil {
+		return err
+	}
+	// The favorite UI collapses episodes/seasons onto their title, but guard
+	// the service too: the Bangumi subject lives on the show/movie row.
+	target := it
+	for depth := 0; depth < 4 && target.ParentID != nil; depth++ {
+		parent, err := s.Store.ItemByID(*target.ParentID)
+		if err != nil {
+			break
+		}
+		target = parent
+	}
+	if target.BGMID <= 0 {
+		return nil
+	}
+	fileID, ok, err := s.Store.FirstFileIDForItemTree(target.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if err := s.Store.EnqueueBangumiSync(userID, fileID, models.BangumiTargetFavorite,
+		target.BGMID, 0, 0, 0, time.Now()); err != nil {
 		return err
 	}
 	s.Wake()
@@ -325,7 +404,8 @@ func (s *Service) Backfill(userID int64) (int64, error) {
 			}
 			return queued, resolveErr
 		}
-		if err := s.Store.EnqueueBangumiSync(userID, fileID, target.SubjectID, target.EpisodeNumber, time.Now()); err != nil {
+		if err := s.Store.EnqueueBangumiSync(userID, fileID, target.Target, target.SubjectID,
+			target.EpisodeNumber, target.SeasonNumber, target.SeasonHops, time.Now()); err != nil {
 			return queued, err
 		}
 	}
@@ -346,8 +426,11 @@ func (s *Service) Backfill(userID int64) (int64, error) {
 }
 
 type syncTarget struct {
+	Target        string
 	SubjectID     int
 	EpisodeNumber int
+	SeasonNumber  int
+	SeasonHops    int
 }
 
 func (s *Service) resolveTarget(fileID int64) (*syncTarget, error) {
@@ -359,17 +442,66 @@ func (s *Service) resolveTarget(fileID int64) (*syncTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	number := it.SourceEpisode
-	if number <= 0 {
-		number = it.Episode
+	if it.Type == "movie" {
+		if it.BGMID <= 0 {
+			return nil, errNotSyncable
+		}
+		return &syncTarget{Target: models.BangumiTargetMovie, SubjectID: it.BGMID}, nil
 	}
-	if it.Type != "episode" || number <= 0 {
+	sourceNumber := it.SourceEpisode
+	if sourceNumber <= 0 {
+		sourceNumber = it.Episode
+	}
+	if it.Type != "episode" || sourceNumber <= 0 {
 		return nil, errNotSyncable
 	}
+	var season *models.Item
 	cur := it
 	for depth := 0; depth < 6 && cur != nil; depth++ {
-		if cur.BGMID > 0 {
-			return &syncTarget{SubjectID: cur.BGMID, EpisodeNumber: number}, nil
+		if cur.Type == "season" {
+			season = cur
+			if cur.BGMID > 0 {
+				num := it.Episode
+				if num <= 0 {
+					num = sourceNumber
+				}
+				seasonNum := cur.Season
+				if seasonNum <= 0 {
+					seasonNum = 1
+				}
+				return &syncTarget{
+					Target: models.BangumiTargetEpisode, SubjectID: cur.BGMID,
+					EpisodeNumber: num, SeasonNumber: seasonNum, SeasonHops: 0,
+				}, nil
+			}
+		}
+		if cur.Type == "show" && cur.BGMID > 0 {
+			seasonNum := 1
+			if season != nil && season.Season > 0 {
+				seasonNum = season.Season
+			}
+			// Season 91+ are scanner-synthesised special collections (OAD / OVA /
+			// 剧场版 / SP / 总集篇). They are not main-story episodes of the show's
+			// subject; marking one would hit the wrong chapter. Only an explicitly
+			// pinned season subject (handled above) may sync such a collection.
+			if seasonNum >= 91 {
+				return nil, errNotSyncable
+			}
+			num := sourceNumber
+			// For a later season not identified as its own subject, the local
+			// episode number is the season-relative one; the worker walks the
+			// show's sequel chain seasonNum-1 hops to the target season subject.
+			if seasonNum > 1 && it.Episode > 0 {
+				num = it.Episode
+			}
+			hops := 0
+			if seasonNum > 1 {
+				hops = seasonNum - 1
+			}
+			return &syncTarget{
+				Target: models.BangumiTargetEpisode, SubjectID: cur.BGMID,
+				EpisodeNumber: num, SeasonNumber: seasonNum, SeasonHops: hops,
+			}, nil
 		}
 		if cur.ParentID == nil {
 			break
@@ -448,6 +580,25 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(parent, bgmAPITimeout)
 	defer cancel()
 	client := s.clientFor(token)
+	if job.Target == "" {
+		job.Target = models.BangumiTargetEpisode
+	}
+	if job.Target == models.BangumiTargetMovie {
+		if err := s.syncMovieWatched(ctx, client, a.Username, job.SubjectID); err != nil {
+			s.handleSyncError(job, err, now)
+			return true, nil
+		}
+		return true, s.completeJob(job, now)
+	}
+	if job.Target == models.BangumiTargetFavorite {
+		if err := s.syncFavoriteWatching(ctx, client, a.Username, job.SubjectID); err != nil {
+			s.handleSyncError(job, err, now)
+			return true, nil
+		}
+		return true, s.completeJob(job, now)
+	}
+
+	subjectID := job.SubjectID
 	episodeNumber := job.EpisodeNumber
 	episodeID := job.EpisodeID
 	// A legacy job may predate the local episode snapshot. Recover it before
@@ -459,34 +610,152 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 			s.handleSyncError(job, resolveErr, now)
 			return true, nil
 		}
+		if target.Target == models.BangumiTargetMovie {
+			job.Target = models.BangumiTargetMovie
+			job.SubjectID = target.SubjectID
+			if err := s.syncMovieWatched(ctx, client, a.Username, job.SubjectID); err != nil {
+				s.handleSyncError(job, err, now)
+				return true, nil
+			}
+			return true, s.completeJob(job, now)
+		}
 		episodeNumber = target.EpisodeNumber
-	}
-	if episodeID == 0 {
-		episodeID, err = s.bangumiEpisodeForNumber(ctx, job.SubjectID, episodeNumber)
-		if err != nil {
-			s.handleSyncError(job, err, now)
-			return true, nil
+		subjectID = target.SubjectID
+		if target.SeasonHops > 0 || target.SeasonNumber > 0 {
+			job.SeasonHops = target.SeasonHops
+			job.SeasonNumber = target.SeasonNumber
 		}
 	}
-	if err := s.Store.SetBangumiJobTarget(job.ID, job.SubjectID, episodeID, episodeNumber, job.AccountGen, job.LeaseToken); err != nil {
+	if episodeID == 0 {
+		resolvedSubject, resolvedEpisode, resolveErr := s.Metadata.ResolveBangumiEpisode(
+			ctx, subjectID, job.SeasonHops, episodeNumber)
+		if resolveErr != nil {
+			s.handleSyncError(job, resolveErr, now)
+			return true, nil
+		}
+		if resolvedSubject > 0 {
+			subjectID = resolvedSubject
+		}
+		episodeID = resolvedEpisode
+	}
+	if err := s.Store.SetBangumiJobTarget(job.ID, subjectID, episodeID, episodeNumber, job.AccountGen, job.LeaseToken); err != nil {
 		if errors.Is(err, db.ErrBangumiJobLeaseLost) {
 			return true, nil
 		}
 		return true, err
 	}
+	job.SubjectID = subjectID
 	job.EpisodeID = episodeID
 	job.EpisodeNumber = episodeNumber
-	// Validate the episode before creating a collection: a wrong subject must
-	// not leave a stray 在看 entry behind.
-	if err := client.EnsureCollection(ctx, a.Username, job.SubjectID); err != nil {
+	// The collection state is handled before the episode write: a series the
+	// viewer already marks 看过 must not be turned back into 在看, and 想看 /
+	// 搁置 have to move to 在看 before Bangumi accepts an episode check.
+	skip, err := s.prepareEpisodeCollection(ctx, client, a.Username, subjectID)
+	if err != nil {
 		s.handleSyncError(job, err, now)
 		return true, nil
 	}
-	if err := client.MarkWatched(ctx, job.SubjectID, []int{episodeID}); err != nil {
+	if skip {
+		return true, s.completeJob(job, now)
+	}
+	if err := client.MarkWatched(ctx, subjectID, []int{episodeID}); err != nil {
 		s.handleSyncError(job, err, now)
 		return true, nil
 	}
+	s.maybeAutoCompleteEpisode(ctx, client, a.Username, subjectID)
+	return true, s.completeJob(job, now)
+}
 
+// prepareEpisodeCollection moves a subject to 在看 (creating the collection
+// when absent) and reports whether the episode should be skipped because the
+// whole subject is already 看过.
+func (s *Service) prepareEpisodeCollection(ctx context.Context, client *Client, username string, subjectID int) (skip bool, err error) {
+	st, err := client.SubjectCollection(ctx, username, subjectID)
+	if err != nil {
+		return false, err
+	}
+	if st == nil {
+		return false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	}
+	switch st.Type {
+	case CollectionDone:
+		return true, nil
+	case CollectionWish, CollectionOnHold, 0:
+		return false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	default:
+		return false, nil
+	}
+}
+
+// maybeAutoCompleteEpisode archives a series as 看过 once every main episode
+// has been checked. The second read is only made when the option is enabled, so
+// the default path adds no extra request.
+func (s *Service) maybeAutoCompleteEpisode(ctx context.Context, client *Client, username string, subjectID int) {
+	if s.Cfg == nil || !s.Cfg.BGM.AnimeAutoComplete {
+		return
+	}
+	st, err := client.SubjectCollection(ctx, username, subjectID)
+	if err != nil || st == nil || st.Type == CollectionDone {
+		return
+	}
+	total := st.TotalEpisodes()
+	if total <= 0 || st.EpStatus < total {
+		return
+	}
+	if err := client.SetCollectionType(ctx, subjectID, CollectionDone); err != nil {
+		log.Printf("Bangumi 自动归档为看过失败 subject=%d: %v", subjectID, err)
+	}
+}
+
+// syncFavoriteWatching marks a locally favorited title as 在看. An existing
+// 看过 is preserved rather than reopened; any other state (missing, 想看, 搁置,
+// 抛弃) moves to 在看. 在看 is already the desired state and costs no write.
+func (s *Service) syncFavoriteWatching(ctx context.Context, client *Client, username string, subjectID int) error {
+	if s.Cfg != nil && !s.Cfg.BGM.FavoriteMarkWatching {
+		return nil
+	}
+	st, err := client.SubjectCollection(ctx, username, subjectID)
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		switch st.Type {
+		case CollectionDoing, CollectionDone:
+			return nil
+		}
+	}
+	return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+}
+
+// syncMovieWatched applies a finished film's action. A film has no episode
+// cells, so completion happens on the subject itself: 看过 when auto-complete is
+// on (the default), otherwise only an absent/想看/搁置 collection moves to 在看.
+func (s *Service) syncMovieWatched(ctx context.Context, client *Client, username string, subjectID int) error {
+	st, err := client.SubjectCollection(ctx, username, subjectID)
+	if err != nil {
+		return err
+	}
+	if st != nil && st.Type == CollectionDone {
+		return nil
+	}
+	autoComplete := true
+	if s.Cfg != nil {
+		autoComplete = s.Cfg.BGM.MovieAutoComplete
+	}
+	if autoComplete {
+		return client.SetCollectionType(ctx, subjectID, CollectionDone)
+	}
+	if st == nil {
+		return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	}
+	switch st.Type {
+	case CollectionWish, CollectionOnHold, 0:
+		return client.SetCollectionType(ctx, subjectID, CollectionDoing)
+	}
+	return nil
+}
+
+func (s *Service) completeJob(job *models.BangumiSyncJob, now time.Time) error {
 	job.Status = jobDone
 	job.Attempts++
 	job.LastError = ""
@@ -494,15 +763,15 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	job.UpdatedAt = now
 	if err := s.Store.UpdateBangumiSyncJob(job); err != nil {
 		if errors.Is(err, db.ErrBangumiJobLeaseLost) {
-			return true, nil
+			return nil
 		}
-		return true, err
+		return err
 	}
 	if err := s.Store.MarkBangumiSyncSuccess(job.UserID, now); err != nil {
-		return true, err
+		return err
 	}
 	s.invalidateCollections(job.UserID)
-	return true, nil
+	return nil
 }
 
 // migrateLegacyToken re-encrypts a token that was saved by a build deriving its
@@ -519,11 +788,42 @@ func (s *Service) migrateLegacyToken(account *models.BangumiAccount, token strin
 }
 
 func (s *Service) handleSyncError(job *models.BangumiSyncJob, err error, now time.Time) {
+	// The shared Bangumi limiter freezes on 429 / transport failures. Requeue
+	// without burning an attempt: the job is not broken, the whole process is
+	// waiting out a cooldown.
+	if delay, ok := bgmlimit.RetryAfter(err); ok && delay > 0 {
+		s.pauseJob(job, err, now, delay)
+		return
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusTooManyRequests {
+		delay := bgmlimit.CooldownRemaining()
+		if delay <= 0 {
+			delay = bgmlimit.DefaultCooldown
+		}
+		s.pauseJob(job, err, now, delay)
+		return
+	}
 	permanent := isPermanent(err)
 	s.finishJob(job, err, now, permanent)
 }
 
+// pauseJob returns a job to pending without counting the attempt as failed.
+func (s *Service) pauseJob(job *models.BangumiSyncJob, err error, now time.Time, delay time.Duration) {
+	if delay < time.Second {
+		delay = time.Second
+	}
+	job.Status = jobPending
+	job.LastError = err.Error()
+	job.NextAttemptAt = now.Add(delay)
+	job.UpdatedAt = now
+	_ = s.Store.UpdateBangumiSyncJob(job)
+}
+
 func isPermanent(err error) bool {
+	if errors.Is(err, metadata.ErrEpisodeNotFound) {
+		return true
+	}
 	var ae *APIError
 	if !errors.As(err, &ae) {
 		return false

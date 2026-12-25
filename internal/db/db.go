@@ -252,9 +252,12 @@ func (s *Store) migrate() error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+			target_kind TEXT NOT NULL DEFAULT 'episode',
 			subject_id INTEGER NOT NULL DEFAULT 0,
 			episode_id INTEGER NOT NULL DEFAULT 0,
 			episode_number INTEGER NOT NULL DEFAULT 0,
+			season_number INTEGER NOT NULL DEFAULT 0,
+			season_hops INTEGER NOT NULL DEFAULT 0,
 			account_generation INTEGER NOT NULL DEFAULT 1,
 			status TEXT NOT NULL DEFAULT 'pending',
 			attempts INTEGER NOT NULL DEFAULT 0,
@@ -407,6 +410,9 @@ func (s *Store) migrateBangumiSchema() error {
 	columns := []struct{ table, name, ddl string }{
 		{"bangumi_accounts", "generation", `ALTER TABLE bangumi_accounts ADD COLUMN generation INTEGER NOT NULL DEFAULT 1`},
 		{"bangumi_sync_jobs", "episode_number", `ALTER TABLE bangumi_sync_jobs ADD COLUMN episode_number INTEGER NOT NULL DEFAULT 0`},
+		{"bangumi_sync_jobs", "target_kind", `ALTER TABLE bangumi_sync_jobs ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'episode'`},
+		{"bangumi_sync_jobs", "season_number", `ALTER TABLE bangumi_sync_jobs ADD COLUMN season_number INTEGER NOT NULL DEFAULT 0`},
+		{"bangumi_sync_jobs", "season_hops", `ALTER TABLE bangumi_sync_jobs ADD COLUMN season_hops INTEGER NOT NULL DEFAULT 0`},
 		{"bangumi_sync_jobs", "account_generation", `ALTER TABLE bangumi_sync_jobs ADD COLUMN account_generation INTEGER NOT NULL DEFAULT 1`},
 		{"bangumi_sync_jobs", "lease_token", `ALTER TABLE bangumi_sync_jobs ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`},
 		{"libraries", "poster_mode", `ALTER TABLE libraries ADD COLUMN poster_mode TEXT NOT NULL DEFAULT 'auto'`},
@@ -449,7 +455,7 @@ func (s *Store) migrateBangumiSchema() error {
 		WHERE episode_number > 0 AND id NOT IN (
 			SELECT MAX(id) FROM bangumi_sync_jobs
 			WHERE episode_number > 0
-			GROUP BY user_id, subject_id, episode_number
+			GROUP BY user_id, target_kind, subject_id, season_number, episode_number
 		)`); err != nil {
 		return err
 	}
@@ -465,12 +471,26 @@ func (s *Store) migrateBangumiSchema() error {
 			return err
 		}
 	}
-	_, err = s.DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bangumi_sync_episode
-		ON bangumi_sync_jobs(user_id, subject_id, episode_number)
-		WHERE episode_number > 0`)
-	if err != nil {
+	// Season-qualified idempotency: S01E05 and S02E05 of one show share the show's
+	// Bangumi subject and local episode number but are different episodes.
+	// Movies have no episode, so they get their own partial unique index.
+	if _, err := s.DB.Exec(`DROP INDEX IF EXISTS idx_bangumi_sync_episode`); err != nil {
 		return err
 	}
+	if _, err := s.DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bangumi_sync_episode
+		ON bangumi_sync_jobs(user_id, target_kind, subject_id, season_number, episode_number)
+		WHERE target_kind='episode'`); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bangumi_sync_movie
+		ON bangumi_sync_jobs(user_id, subject_id)
+		WHERE target_kind='movie'`); err != nil {
+		return err
+	}
+	// Favorite jobs intentionally have no unique index over all statuses: a
+	// rejected favorite job must still be retriable by Backfill, and a later
+	// favorite action after completion may enqueue a fresh no-op job. The
+	// INSERT itself only checks for an in-flight favorite.
 	return s.reconcileBangumiSyncGenerations(time.Now())
 }
 
@@ -564,9 +584,12 @@ func (s *Store) rebuildBangumiSyncJobs() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+		target_kind TEXT NOT NULL DEFAULT 'episode',
 		subject_id INTEGER NOT NULL DEFAULT 0,
 		episode_id INTEGER NOT NULL DEFAULT 0,
 		episode_number INTEGER NOT NULL DEFAULT 0,
+		season_number INTEGER NOT NULL DEFAULT 0,
+		season_hops INTEGER NOT NULL DEFAULT 0,
 		account_generation INTEGER NOT NULL DEFAULT 1,
 		status TEXT NOT NULL DEFAULT 'pending',
 		attempts INTEGER NOT NULL DEFAULT 0,
@@ -579,11 +602,11 @@ func (s *Store) rebuildBangumiSyncJobs() error {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO bangumi_sync_jobs_new
-		(id, user_id, file_id, subject_id, episode_id, episode_number,
-		 account_generation, status, attempts, lease_token, next_attempt_at,
-		 last_error, created_at, updated_at)
-		SELECT id, user_id, file_id, subject_id, episode_id, episode_number,
-			account_generation,
+		(id, user_id, file_id, target_kind, subject_id, episode_id, episode_number,
+		 season_number, season_hops, account_generation, status, attempts,
+		 lease_token, next_attempt_at, last_error, created_at, updated_at)
+		SELECT id, user_id, file_id, 'episode', subject_id, episode_id, episode_number,
+			0, 0, account_generation,
 			CASE WHEN status='processing' THEN 'pending' ELSE status END,
 			attempts, '',
 			CASE WHEN status='processing' THEN ? ELSE next_attempt_at END,
@@ -1743,6 +1766,28 @@ func (s *Store) FilesByItem(itemID int64) ([]models.MediaFile, error) {
 	return out, rows.Err()
 }
 
+// FirstFileIDForItemTree returns any file belonging to the item or one of its
+// descendants. Favorite sync needs a file ID only to satisfy the job table's
+// foreign key; the worker never reads the file, so the nearest descendant is
+// enough.
+func (s *Store) FirstFileIDForItemTree(itemID int64) (int64, bool, error) {
+	var id int64
+	err := s.DB.QueryRow(`WITH RECURSIVE tree(id) AS (
+			SELECT ?
+			UNION
+			SELECT i.id FROM items i JOIN tree t ON i.parent_id = t.id
+		)
+		SELECT f.id FROM files f JOIN tree t ON f.item_id = t.id
+		ORDER BY f.id LIMIT 1`, itemID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
 // FileState is what a stored file row remembers about the file on the source.
 type FileState struct {
 	FileID int64
@@ -2475,24 +2520,68 @@ func (s *Store) DeleteBangumiAccount(userID int64) error {
 	return tx.Commit()
 }
 
-// EnqueueBangumiSync records a completed local episode; the worker resolves the
-// Bangumi chapter later. A duplicate is a successful no-op.
-func (s *Store) EnqueueBangumiSync(userID, fileID int64, subjectID, episodeNumber int, now time.Time) error {
-	if subjectID <= 0 || episodeNumber <= 0 {
-		return fmt.Errorf("Bangumi 条目或本地集数无效")
+// EnqueueBangumiSync records a completed local episode or film; the worker
+// resolves the Bangumi chapter later. A duplicate is a successful no-op.
+//
+// target is models.BangumiTargetEpisode or models.BangumiTargetMovie. An
+// episode job is idempotent per (user, subject, season, episode); a movie has
+// no episode number and is idempotent per (user, subject).
+func (s *Store) EnqueueBangumiSync(userID, fileID int64, target string, subjectID, episodeNumber, seasonNumber, seasonHops int, now time.Time) error {
+	if target == "" {
+		target = models.BangumiTargetEpisode
 	}
-	_, err := s.DB.Exec(`INSERT INTO bangumi_sync_jobs
-		(user_id, file_id, subject_id, episode_id, episode_number, account_generation,
-		 status, attempts, lease_token, next_attempt_at, last_error, created_at, updated_at)
-		SELECT ?, ?, ?, 0, ?, COALESCE((SELECT generation FROM bangumi_accounts WHERE user_id=?), 0),
-			'pending', 0, '', ?, '', ?, ?
-		WHERE EXISTS (SELECT 1 FROM bangumi_accounts WHERE user_id=?)
-		  AND NOT EXISTS (SELECT 1 FROM bangumi_sync_jobs
-			WHERE user_id=? AND subject_id=? AND episode_number=?)`,
-		userID, fileID, subjectID, episodeNumber, userID, now, now, now,
-		userID, userID, subjectID, episodeNumber)
+	if subjectID <= 0 {
+		return fmt.Errorf("Bangumi 条目无效")
+	}
+	var err error
+	switch target {
+	case models.BangumiTargetMovie:
+		_, err = s.DB.Exec(`INSERT INTO bangumi_sync_jobs
+			(user_id, file_id, target_kind, subject_id, episode_id, episode_number,
+			 season_number, season_hops, account_generation, status, attempts,
+			 lease_token, next_attempt_at, last_error, created_at, updated_at)
+			SELECT ?, ?, 'movie', ?, 0, 0, 0, 0,
+				COALESCE((SELECT generation FROM bangumi_accounts WHERE user_id=?), 0),
+				'pending', 0, '', ?, '', ?, ?
+			WHERE EXISTS (SELECT 1 FROM bangumi_accounts WHERE user_id=?)
+			  AND NOT EXISTS (SELECT 1 FROM bangumi_sync_jobs
+				WHERE user_id=? AND target_kind='movie' AND subject_id=?)`,
+			userID, fileID, subjectID, userID, now, now, now, userID, userID, subjectID)
+	case models.BangumiTargetFavorite:
+		_, err = s.DB.Exec(`INSERT INTO bangumi_sync_jobs
+			(user_id, file_id, target_kind, subject_id, episode_id, episode_number,
+			 season_number, season_hops, account_generation, status, attempts,
+			 lease_token, next_attempt_at, last_error, created_at, updated_at)
+			SELECT ?, ?, 'favorite', ?, 0, 0, 0, 0,
+				COALESCE((SELECT generation FROM bangumi_accounts WHERE user_id=?), 0),
+				'pending', 0, '', ?, '', ?, ?
+			WHERE EXISTS (SELECT 1 FROM bangumi_accounts WHERE user_id=?)
+			  AND NOT EXISTS (SELECT 1 FROM bangumi_sync_jobs
+				WHERE user_id=? AND target_kind='favorite' AND subject_id=?
+				  AND status IN ('pending','processing'))`,
+			userID, fileID, subjectID, userID, now, now, now, userID, userID, subjectID)
+	case models.BangumiTargetEpisode:
+		if episodeNumber <= 0 {
+			return fmt.Errorf("本地集数无效")
+		}
+		_, err = s.DB.Exec(`INSERT INTO bangumi_sync_jobs
+			(user_id, file_id, target_kind, subject_id, episode_id, episode_number,
+			 season_number, season_hops, account_generation, status, attempts,
+			 lease_token, next_attempt_at, last_error, created_at, updated_at)
+			SELECT ?, ?, 'episode', ?, 0, ?, ?, ?,
+				COALESCE((SELECT generation FROM bangumi_accounts WHERE user_id=?), 0),
+				'pending', 0, '', ?, '', ?, ?
+			WHERE EXISTS (SELECT 1 FROM bangumi_accounts WHERE user_id=?)
+			  AND NOT EXISTS (SELECT 1 FROM bangumi_sync_jobs
+				WHERE user_id=? AND target_kind='episode' AND subject_id=?
+				  AND season_number=? AND episode_number=?)`,
+			userID, fileID, subjectID, episodeNumber, seasonNumber, seasonHops, userID,
+			now, now, now, userID, userID, subjectID, seasonNumber, episodeNumber)
+	default:
+		return fmt.Errorf("不支持的同步目标类型: %s", target)
+	}
 	if err != nil {
-		if isBangumiEpisodeDuplicate(err) {
+		if isBangumiDuplicate(err) {
 			return nil
 		}
 		return err
@@ -2506,8 +2595,10 @@ func (s *Store) SetBangumiJobTarget(jobID int64, subjectID, episodeID, episodeNu
 	var duplicate int
 	err := s.DB.QueryRow(`SELECT 1 FROM bangumi_sync_jobs
 		WHERE user_id=(SELECT user_id FROM bangumi_sync_jobs WHERE id=?)
-		  AND subject_id=? AND episode_number=? AND id<>? LIMIT 1`,
-		jobID, subjectID, episodeNumber, jobID).Scan(&duplicate)
+		  AND target_kind='episode' AND subject_id=? AND episode_number=?
+		  AND season_number=(SELECT season_number FROM bangumi_sync_jobs WHERE id=?)
+		  AND id<>? LIMIT 1`,
+		jobID, subjectID, episodeNumber, jobID, jobID).Scan(&duplicate)
 	if err == nil {
 		return s.DeleteBangumiJobIfLeased(jobID, leaseToken)
 	}
@@ -2516,13 +2607,14 @@ func (s *Store) SetBangumiJobTarget(jobID int64, subjectID, episodeID, episodeNu
 	}
 	res, err := s.DB.Exec(`UPDATE bangumi_sync_jobs
 		SET subject_id=?, episode_id=?, episode_number=?
-		WHERE id=? AND status='processing' AND account_generation=? AND lease_token=?
+		WHERE id=? AND target_kind='episode' AND status='processing'
+		  AND account_generation=? AND lease_token=?
 		  AND EXISTS (SELECT 1 FROM bangumi_accounts a
 			WHERE a.user_id=bangumi_sync_jobs.user_id
 			  AND a.generation=bangumi_sync_jobs.account_generation)`,
 		subjectID, episodeID, episodeNumber, jobID, generation, leaseToken)
 	if err != nil {
-		if isBangumiEpisodeDuplicate(err) {
+		if isBangumiDuplicate(err) {
 			// Another job already covers this local episode. Delete this
 			// placeholder so it cannot remain stuck in processing.
 			return s.DeleteBangumiJobIfLeased(jobID, leaseToken)
@@ -2535,15 +2627,13 @@ func (s *Store) SetBangumiJobTarget(jobID int64, subjectID, episodeID, episodeNu
 	return nil
 }
 
-func isBangumiEpisodeDuplicate(err error) bool {
+func isBangumiDuplicate(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unique constraint failed") &&
-		strings.Contains(msg, "bangumi_sync_jobs.user_id") &&
-		strings.Contains(msg, "bangumi_sync_jobs.subject_id") &&
-		strings.Contains(msg, "bangumi_sync_jobs.episode_number")
+		strings.Contains(msg, "bangumi_sync_jobs")
 }
 
 // DeleteBangumiJobIfLeased removes an obsolete processing row only if the
@@ -2618,18 +2708,18 @@ func (s *Store) ClaimBangumiSyncJob(now time.Time) (*models.BangumiSyncJob, erro
 	defer tx.Rollback()
 
 	job := &models.BangumiSyncJob{}
-	err = tx.QueryRow(`SELECT id, user_id, file_id, subject_id, episode_id, episode_number,
-		account_generation, status, attempts, next_attempt_at,
-		last_error, created_at, updated_at
+	err = tx.QueryRow(`SELECT id, user_id, file_id, target_kind, subject_id, episode_id,
+		episode_number, season_number, season_hops, account_generation, status,
+		attempts, next_attempt_at, last_error, created_at, updated_at
 		FROM bangumi_sync_jobs
 		WHERE status='pending' AND next_attempt_at<=?
 		  AND EXISTS (SELECT 1 FROM bangumi_accounts a
 			WHERE a.user_id=bangumi_sync_jobs.user_id
 			  AND a.generation=bangumi_sync_jobs.account_generation)
 		ORDER BY next_attempt_at, id LIMIT 1`, now).
-		Scan(&job.ID, &job.UserID, &job.FileID, &job.SubjectID, &job.EpisodeID,
-			&job.EpisodeNumber, &job.AccountGen, &job.Status, &job.Attempts, &job.NextAttemptAt,
-			&job.LastError,
+		Scan(&job.ID, &job.UserID, &job.FileID, &job.Target, &job.SubjectID, &job.EpisodeID,
+			&job.EpisodeNumber, &job.SeasonNumber, &job.SeasonHops, &job.AccountGen,
+			&job.Status, &job.Attempts, &job.NextAttemptAt, &job.LastError,
 			&job.CreatedAt, &job.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
