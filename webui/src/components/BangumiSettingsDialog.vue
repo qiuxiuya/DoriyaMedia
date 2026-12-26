@@ -77,7 +77,7 @@ function stopBgmPolling() {
 }
 
 function syncBgmPolling() {
-  const active = !!bgm.value?.connected && !!bgm.value.sync_enabled && bgm.value.pending > 0
+  const active = props.open && (bgm.value?.next_probe_at || (bgm.value?.connected && bgm.value.sync_enabled && bgm.value.pending > 0))
   if (active && !bgmPoll) {
     bgmPoll = setInterval(() => loadBangumi({ silent: true }), 4000)
   } else if (!active) {
@@ -180,6 +180,23 @@ async function toggleBangumiSync(event) {
   }
 }
 
+async function probeBangumi() {
+  bgmError.value = bgmNotice.value = ''
+  bgmBusy.value = true
+  try {
+    const { checked, status } = await api.post('/api/bangumi/account/probe')
+    if (!props.open) return
+    bgm.value = status
+    syncBgmPolling()
+    if (status.api_state === 'online') toast.ok('Bangumi 已恢复')
+    else if (!checked) bgmNotice.value = '正在探测或冷却中，将按计划自动探测。'
+  } catch (e) {
+    bgmError.value = e.message
+  } finally {
+    bgmBusy.value = false
+  }
+}
+
 async function backfillBangumi() {
   bgmError.value = bgmNotice.value = ''
   bgmBusy.value = true
@@ -246,6 +263,17 @@ async function disconnectBangumi() {
         </Transition>
 
         <section class="bgm">
+          <div v-if="bgm?.next_probe_at" role="status" class="bgm-actions">
+            <div class="grow">
+              <b>{{ bgm.api_reason }}</b>
+              <p v-if="bgm.api_state === 'offline' && bgm.sync_enabled" class="tiny">同步已暂缓，恢复后会自动补齐。</p>
+              <p class="tiny">
+                {{ bgm.api_probing ? '正在探测…' : `下次探测 ${new Date(bgm.next_probe_at).toLocaleTimeString()}` }}
+                <span v-if="bgm.api_latency_ms"> · 最近耗时 {{ (bgm.api_latency_ms / 1000).toFixed(1) }} 秒</span>
+              </p>
+            </div>
+            <button class="btn sm" :disabled="bgmBusy || bgm.api_probing" @click="probeBangumi">立即探测</button>
+          </div>
           <div v-if="bgmLoading" class="bgm-loading">
             <span class="sk bgm-sk"></span>
             <span class="tiny">正在读取连接状态…</span>

@@ -153,10 +153,10 @@ func TestRetryAfterUnwraps(t *testing.T) {
 }
 
 func TestParseRetryAfter(t *testing.T) {
-	if got := parseRetryAfter("120"); got != 2*time.Minute {
+	if got := ParseRetryAfter("120"); got != 2*time.Minute {
 		t.Fatalf("seconds form = %s", got)
 	}
-	if got := parseRetryAfter(""); got != 0 {
+	if got := ParseRetryAfter(""); got != 0 {
 		t.Fatalf("empty = %s", got)
 	}
 }

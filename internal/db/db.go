@@ -247,6 +247,14 @@ func (s *Store) migrate() error {
 			last_sync_at TIMESTAMP,
 			last_error TEXT NOT NULL DEFAULT ''
 		)`,
+		`CREATE TABLE IF NOT EXISTS bangumi_collection_cache (
+			user_id INTEGER NOT NULL REFERENCES bangumi_accounts(user_id) ON DELETE CASCADE,
+			cache_key TEXT NOT NULL,
+			stored_at INTEGER NOT NULL,
+			fresh INTEGER NOT NULL DEFAULT 1,
+			page BLOB NOT NULL,
+			PRIMARY KEY (user_id, cache_key)
+		)`,
 		// The worker fills episode_id after resolving it. The local episode
 		// number is the idempotency key; the remote ID is snapshotted later.
 		`CREATE TABLE IF NOT EXISTS bangumi_sync_jobs (
@@ -2556,6 +2564,9 @@ func (s *Store) saveBangumiCredentialOnce(a *models.BangumiAccount) (retry bool,
 	} else {
 		a.LastSyncAt = nil
 	}
+	if _, err := tx.Exec(`DELETE FROM bangumi_collection_cache WHERE user_id=?`, a.UserID); err != nil {
+		return false, err
+	}
 	if currentUsername != a.Username {
 		if _, err := tx.Exec(`DELETE FROM bangumi_sync_jobs WHERE user_id=?`, a.UserID); err != nil {
 			return false, err
@@ -2811,6 +2822,36 @@ func (s *Store) CompletedProgressFiles(userID int64) ([]int64, error) {
 			return nil, err
 		}
 		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// BangumiUnsyncedSubjects returns subjects with queued or failed sync work.
+func (s *Store) BangumiUnsyncedSubjects(userID int64, subjectIDs []int) (map[int]bool, error) {
+	out := make(map[int]bool)
+	if len(subjectIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(subjectIDs))
+	args := make([]any, 0, len(subjectIDs)+1)
+	args = append(args, userID)
+	for i, id := range subjectIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := `SELECT DISTINCT subject_id FROM bangumi_sync_jobs
+		WHERE user_id=? AND status IN ('pending','processing','failed') AND subject_id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := s.DB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
 	}
 	return out, rows.Err()
 }

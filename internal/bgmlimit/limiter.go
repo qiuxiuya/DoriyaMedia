@@ -39,7 +39,7 @@ const (
 	DefaultRate           = 1.0
 	DefaultBurst          = 3
 	DefaultCooldown       = 60 * time.Second
-	MaxCooldown           = time.Hour
+	MaxCooldown           = MaxProbeInterval
 	DefaultUnreachableTTL = 5 * time.Minute
 
 	// maxWait bounds one reservation. A rate below the documented minimum would
@@ -103,6 +103,7 @@ type Limiter struct {
 	cooldownStep  int
 
 	unreachableUntil time.Time
+	monitor          *monitor
 
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
@@ -152,28 +153,26 @@ func Configure(rate float64, burst int) {
 func (l *Limiter) Wait(ctx context.Context) error {
 	l.mu.Lock()
 	now := l.now()
-	if l.unreachableUntil.After(now) {
-		d := l.unreachableUntil.Sub(now)
+	if err := l.blockedLocked(now); err != nil {
 		l.mu.Unlock()
-		return &RetryError{Err: ErrUnreachable, After: d}
+		return err
 	}
-	if l.cooldownUntil.After(now) {
-		d := l.cooldownUntil.Sub(now)
-		l.mu.Unlock()
-		return &RetryError{Err: ErrCooldown, After: d}
+	rate, burst := l.rate, l.burst
+	if l.monitor != nil && l.monitor.State == "slow" {
+		rate, burst = min(rate, 0.1), 1
 	}
 	if l.last.IsZero() {
 		l.last = now
 		l.tokens = l.burst
 	}
 	if elapsed := now.Sub(l.last); elapsed > 0 {
-		l.tokens = math.Min(l.burst, l.tokens+elapsed.Seconds()*l.rate)
+		l.tokens = math.Min(burst, l.tokens+elapsed.Seconds()*rate)
 		l.last = now
 	}
 	l.tokens--
 	var wait time.Duration
 	if l.tokens < 0 {
-		wait = time.Duration((-l.tokens / l.rate) * float64(time.Second))
+		wait = time.Duration((-l.tokens / rate) * float64(time.Second))
 	}
 	if wait > maxWait {
 		// Roll the reservation back: returning a retry delay is better than
@@ -187,7 +186,13 @@ func (l *Limiter) Wait(ctx context.Context) error {
 	if wait <= 0 {
 		return nil
 	}
-	return l.sleep(ctx, wait)
+	if err := l.sleep(ctx, wait); err != nil {
+		return err
+	}
+	// Another request may have opened the circuit during this reservation.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.blockedLocked(l.now())
 }
 
 // OnResponse feeds an HTTP status and Retry-After hint back into the limiter.
@@ -213,15 +218,18 @@ func (l *Limiter) OnResponse(status int, retryAfter time.Duration) {
 		if cooldown > MaxCooldown {
 			cooldown = MaxCooldown
 		}
-		l.cooldownUntil = now.Add(cooldown)
+		l.cooldownUntil = maxTime(l.cooldownUntil, now.Add(cooldown))
+		if l.monitor != nil {
+			l.monitor.pause("Bangumi 请求受限", l.cooldownUntil)
+		}
 		// Drop any queued debt so requests resume at the normal rate after the
 		// cooldown instead of firing a burst.
 		l.tokens = 0
 		l.last = now
 		return
 	}
-	if status >= http.StatusInternalServerError {
-		l.unreachableUntil = now.Add(DefaultUnreachableTTL)
+	if status >= http.StatusInternalServerError || status == http.StatusRequestTimeout {
+		l.unavailableLocked("Bangumi 服务暂时不可用")
 	} else {
 		l.unreachableUntil = time.Time{}
 	}
@@ -238,7 +246,7 @@ func (l *Limiter) OnError(err error) {
 		return
 	}
 	l.mu.Lock()
-	l.unreachableUntil = l.now().Add(DefaultUnreachableTTL)
+	l.unavailableLocked("Bangumi 网络异常或请求超时")
 	l.mu.Unlock()
 }
 
@@ -296,6 +304,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
+	started := time.Now() // exclude local rate-limit waits
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		if t.limiter != nil {
@@ -304,12 +313,16 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if t.limiter != nil {
-		t.limiter.OnResponse(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")))
+		t.limiter.OnResponse(resp.StatusCode, ParseRetryAfter(resp.Header.Get("Retry-After")))
+		if resp.StatusCode < 400 {
+			t.limiter.latency(time.Since(started))
+		}
 	}
 	return resp, nil
 }
 
-func parseRetryAfter(raw string) time.Duration {
+// ParseRetryAfter parses both forms of the HTTP Retry-After header.
+func ParseRetryAfter(raw string) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
@@ -348,6 +361,7 @@ func CooldownRemaining() time.Duration {
 func ResetForTest() {
 	l := defaultLimiter
 	l.mu.Lock()
+	l.monitor = nil
 	l.cooldownUntil = time.Time{}
 	l.cooldownStep = 0
 	l.unreachableUntil = time.Time{}

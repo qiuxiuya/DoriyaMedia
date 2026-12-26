@@ -128,6 +128,16 @@ func (s *Server) handleBangumiAutoCompleteUpdate(w http.ResponseWriter, r *http.
 	writeJSON(w, 200, s.bangumiAutoCompleteView(user))
 }
 
+func (s *Server) handleBangumiProbe(w http.ResponseWriter, r *http.Request, user *models.User) {
+	checked := s.BangumiSync.ProbeNow()
+	st, err := s.BangumiSync.Status(user.ID)
+	if err != nil {
+		fail(w, 500, "读取 Bangumi 同步状态失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"checked": checked, "status": st})
+}
+
 func (s *Server) handleBangumiBackfill(w http.ResponseWriter, r *http.Request, user *models.User) {
 	n, err := s.BangumiSync.Backfill(user.ID)
 	if err != nil {

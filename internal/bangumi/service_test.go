@@ -1086,9 +1086,24 @@ func TestCollectionsRefreshBypassesCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Collections cached: %v", err)
 	}
-	if second.Items[0].EpStatus != 1 || requestCount() != 1 {
-		t.Fatalf("cached page ep_status=%d requests=%d, want 1 cached without a new upstream call",
-			second.Items[0].EpStatus, requestCount())
+	if second.Items[0].EpStatus != 1 || second.Items[0].Unsynced || requestCount() != 1 {
+		t.Fatalf("cached page = %+v requests=%d, want cached page without an unsynced job",
+			second.Items[0], requestCount())
+	}
+	file := addLibraryAndFile(t, s, u.ID, &models.Item{Type: "movie", Name: "Show", BGMID: 100})
+	if err := s.Store.EnqueueBangumiSync(u.ID, file.ID, models.BangumiTargetMovie, 100, 0, 0, 0, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := s.Collections(ctx, u.ID, 3, 0, 50, false)
+	if err != nil || !queued.Items[0].Unsynced || requestCount() != 1 {
+		t.Fatalf("cached queued item = %+v requests=%d err=%v", queued, requestCount(), err)
+	}
+	if _, err := s.Store.DB.Exec(`UPDATE bangumi_sync_jobs SET status='done' WHERE user_id=? AND subject_id=100`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	settled, err := s.Collections(ctx, u.ID, 3, 0, 50, false)
+	if err != nil || settled.Items[0].Unsynced || requestCount() != 1 {
+		t.Fatalf("cached completed item = %+v requests=%d err=%v", settled, requestCount(), err)
 	}
 	refreshed, err := s.Collections(ctx, u.ID, 3, 0, 50, true)
 	if err != nil {

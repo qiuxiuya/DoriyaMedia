@@ -372,6 +372,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/bangumi/account", s.requireAuth(s.handleBangumiDisconnect))
 	mux.HandleFunc("PUT /api/bangumi/account/settings", s.requireAuth(s.handleBangumiSettings))
 	mux.HandleFunc("POST /api/bangumi/account/sync", s.requireAuth(s.handleBangumiBackfill))
+	mux.HandleFunc("POST /api/bangumi/account/probe", s.requireAuth(s.handleBangumiProbe))
 	mux.HandleFunc("GET /api/bangumi/auto-complete", s.requireAuth(s.handleBangumiAutoComplete))
 	mux.HandleFunc("PUT /api/bangumi/auto-complete", s.requireAdmin(s.handleBangumiAutoCompleteUpdate))
 	mux.HandleFunc("GET /api/bangumi/collections", s.requireAuth(s.handleBangumiCollections))

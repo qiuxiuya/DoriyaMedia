@@ -304,23 +304,29 @@ type BangumiSyncJob struct {
 
 // BangumiSyncStatus is the account view the settings dialog consumes.
 type BangumiSyncStatus struct {
-	Connected   bool       `json:"connected"`
-	Username    string     `json:"username,omitempty"`
-	Nickname    string     `json:"nickname,omitempty"`
-	AvatarURL   string     `json:"avatar_url,omitempty"`
-	SyncEnabled bool       `json:"sync_enabled"`
-	ConnectedAt *time.Time `json:"connected_at,omitempty"`
-	LastSyncAt  *time.Time `json:"last_sync_at,omitempty"`
-	LastError   string     `json:"last_error,omitempty"`
-	Pending     int        `json:"pending"`
-	Failed      int        `json:"failed"`
-	Synced      int        `json:"synced"`
+	APIState     string     `json:"api_state"`
+	APIReason    string     `json:"api_reason,omitempty"`
+	APIProbing   bool       `json:"api_probing"`
+	APILatencyMS int64      `json:"api_latency_ms"`
+	NextProbeAt  *time.Time `json:"next_probe_at,omitempty"`
+	Connected    bool       `json:"connected"`
+	Username     string     `json:"username,omitempty"`
+	Nickname     string     `json:"nickname,omitempty"`
+	AvatarURL    string     `json:"avatar_url,omitempty"`
+	SyncEnabled  bool       `json:"sync_enabled"`
+	ConnectedAt  *time.Time `json:"connected_at,omitempty"`
+	LastSyncAt   *time.Time `json:"last_sync_at,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	Pending      int        `json:"pending"`
+	Failed       int        `json:"failed"`
+	Synced       int        `json:"synced"`
 }
 
 // BangumiCollectionsPage is the safe, paginated collection view used by the
 // viewer's Bangumi shelf. The access token is intentionally absent: the
 // account fields mirror only the public identity stored with the credential.
 type BangumiCollectionsPage struct {
+	Stale     bool                    `json:"stale,omitempty"`
 	Connected bool                    `json:"connected"`
 	Username  string                  `json:"username"`
 	Nickname  string                  `json:"nickname"`
@@ -348,6 +354,7 @@ type BangumiCollectionItem struct {
 	CollectionType int     `json:"collection_type"`
 	EpStatus       int     `json:"ep_status"`
 	UpdatedAt      string  `json:"updated_at"`
+	Unsynced       bool    `json:"unsynced,omitempty"`
 	LocalItemID    int64   `json:"local_item_id"`
 	// LocalItemType decides the route: a season row opens /season/{id} rather
 	// than /item/{id}.

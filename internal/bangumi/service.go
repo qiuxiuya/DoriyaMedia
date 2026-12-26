@@ -54,9 +54,6 @@ type Service struct {
 
 	tokenKeyOnce sync.Once
 	tokenKeyRaw  []byte
-
-	collMu   sync.Mutex
-	collMemo map[string]collectionsCacheEntry
 }
 
 func NewService(store *db.Store, meta *metadata.Manager, cfg *config.Config) *Service {
@@ -110,6 +107,7 @@ func bgmHTTPClient(cfg *config.Config, timeout time.Duration) *http.Client {
 
 func (s *Service) Start() {
 	s.startOnce.Do(func() {
+		go s.probeLoop(bgmlimit.EnableProbes())
 		go s.loop()
 	})
 }
@@ -160,7 +158,14 @@ func (s *Service) processDue(limit int) {
 // Status returns the safe account view used by the settings dialog. The token
 // itself never leaves the server.
 func (s *Service) Status(userID int64) (*models.BangumiSyncStatus, error) {
-	st := &models.BangumiSyncStatus{}
+	h := bgmlimit.CurrentHealth()
+	st := &models.BangumiSyncStatus{
+		APIState: h.State, APIReason: h.Reason, APIProbing: h.Probing,
+		APILatencyMS: h.Latency.Milliseconds(),
+	}
+	if !h.NextProbe.IsZero() {
+		st.NextProbeAt = &h.NextProbe
+	}
 	a, err := s.Store.BangumiAccountByUser(userID)
 	switch {
 	case err == nil:
@@ -258,7 +263,6 @@ func friendlyAuthError(err error) error {
 func (s *Service) Disconnect(userID int64) error {
 	unlock := s.lockUser(userID)
 	defer unlock()
-	s.invalidateCollections(userID)
 	return s.Store.DeleteBangumiAccount(userID)
 }
 
@@ -555,6 +559,9 @@ func bangumiEpisodeNumberID(eps []metadata.BgmEpisodeMeta, number int) int {
 }
 
 func (s *Service) processOne(parent context.Context) (bool, error) {
+	if bgmlimit.CurrentHealth().State == "offline" {
+		return false, nil
+	}
 	now := time.Now()
 	job, err := s.Store.ClaimBangumiSyncJob(now)
 	if err != nil || job == nil {
@@ -598,14 +605,14 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	}
 	if job.Target == models.BangumiTargetMovie {
 		if err := s.syncMovieWatched(ctx, client, a.Username, job.SubjectID); err != nil {
-			s.handleSyncError(job, err, now)
+			s.handleSyncError(job, err)
 			return true, nil
 		}
 		return true, s.completeJob(job, now)
 	}
 	if job.Target == models.BangumiTargetFavorite {
 		if err := s.syncFavoriteState(ctx, client, job.UserID, job.FileID, a.Username, job.SubjectID); err != nil {
-			s.handleSyncError(job, err, now)
+			s.handleSyncError(job, err)
 			return true, nil
 		}
 		return true, s.completeJob(job, now)
@@ -620,14 +627,14 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	if episodeNumber <= 0 {
 		target, resolveErr := s.resolveTarget(job.FileID)
 		if resolveErr != nil {
-			s.handleSyncError(job, resolveErr, now)
+			s.handleSyncError(job, resolveErr)
 			return true, nil
 		}
 		if target.Target == models.BangumiTargetMovie {
 			job.Target = models.BangumiTargetMovie
 			job.SubjectID = target.SubjectID
 			if err := s.syncMovieWatched(ctx, client, a.Username, job.SubjectID); err != nil {
-				s.handleSyncError(job, err, now)
+				s.handleSyncError(job, err)
 				return true, nil
 			}
 			return true, s.completeJob(job, now)
@@ -643,7 +650,7 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 		resolvedSubject, resolvedEpisode, resolveErr := s.Metadata.ResolveBangumiEpisode(
 			ctx, subjectID, job.SeasonHops, episodeNumber)
 		if resolveErr != nil {
-			s.handleSyncError(job, resolveErr, now)
+			s.handleSyncError(job, resolveErr)
 			return true, nil
 		}
 		if resolvedSubject > 0 {
@@ -665,7 +672,7 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	// 搁置 have to move to 在看 before Bangumi accepts an episode check.
 	st, skip, err := s.prepareEpisodeCollection(ctx, client, a.Username, subjectID)
 	if err != nil {
-		s.handleSyncError(job, err, now)
+		s.handleSyncError(job, err)
 		return true, nil
 	}
 	if skip {
@@ -677,14 +684,20 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	if episodeAlreadyMarked(st, episodeNumber) && s.localEpisodePlayed(job.UserID, job.FileID) {
 		// The state already read above is fresh, so auto-archive can reuse it
 		// instead of spending another GET on the same subject.
-		s.autoCompleteEpisodeState(ctx, client, subjectID, st)
+		if err := s.autoCompleteEpisodeState(ctx, client, subjectID, st); err != nil {
+			s.handleSyncError(job, err)
+			return true, nil
+		}
 		return true, s.completeJob(job, now)
 	}
 	if err := client.MarkWatched(ctx, subjectID, []int{episodeID}); err != nil {
-		s.handleSyncError(job, err, now)
+		s.handleSyncError(job, err)
 		return true, nil
 	}
-	s.maybeAutoCompleteEpisode(ctx, client, a.Username, subjectID)
+	if err := s.maybeAutoCompleteEpisode(ctx, client, a.Username, subjectID); err != nil {
+		s.handleSyncError(job, err)
+		return true, nil
+	}
 	return true, s.completeJob(job, now)
 }
 
@@ -734,33 +747,28 @@ func (s *Service) localEpisodePlayed(userID, fileID int64) bool {
 // maybeAutoCompleteEpisode archives a series as 看过 once every main episode
 // has been checked. The second read is only made when the option is enabled, so
 // the default path adds no extra request.
-func (s *Service) maybeAutoCompleteEpisode(ctx context.Context, client *Client, username string, subjectID int) {
+func (s *Service) maybeAutoCompleteEpisode(ctx context.Context, client *Client, username string, subjectID int) error {
 	if s.Cfg == nil || !s.Cfg.BGM.AnimeAutoComplete {
-		return
+		return nil
 	}
 	st, err := client.SubjectCollection(ctx, username, subjectID)
 	if err != nil {
-		return
+		return err
 	}
-	s.autoCompleteEpisodeState(ctx, client, subjectID, st)
+	return s.autoCompleteEpisodeState(ctx, client, subjectID, st)
 }
 
 // autoCompleteEpisodeState archives a series using a collection state that was
 // already fetched, avoiding an extra request when the worker already has it.
-func (s *Service) autoCompleteEpisodeState(ctx context.Context, client *Client, subjectID int, st *SubjectCollection) {
-	if s.Cfg == nil || !s.Cfg.BGM.AnimeAutoComplete {
-		return
-	}
-	if st == nil || st.Type == CollectionDone {
-		return
+func (s *Service) autoCompleteEpisodeState(ctx context.Context, client *Client, subjectID int, st *SubjectCollection) error {
+	if s.Cfg == nil || !s.Cfg.BGM.AnimeAutoComplete || st == nil || st.Type == CollectionDone {
+		return nil
 	}
 	total := st.TotalEpisodes()
 	if total <= 0 || st.EpStatus < total {
-		return
+		return nil
 	}
-	if err := client.SetCollectionType(ctx, subjectID, CollectionDone); err != nil {
-		log.Printf("Bangumi 自动归档为看过失败 subject=%d: %v", subjectID, err)
-	}
+	return client.SetCollectionType(ctx, subjectID, CollectionDone)
 }
 
 // favoriteTitleForFile walks from a job's file to the title row a favorite
@@ -949,7 +957,7 @@ func (s *Service) completeJob(job *models.BangumiSyncJob, now time.Time) error {
 	if err := s.Store.MarkBangumiSyncSuccess(job.UserID, now); err != nil {
 		return err
 	}
-	s.invalidateCollections(job.UserID)
+	_ = s.Store.ExpireBangumiPages(job.UserID)
 	return nil
 }
 
@@ -966,35 +974,45 @@ func (s *Service) migrateLegacyToken(account *models.BangumiAccount, token strin
 	}
 }
 
-func (s *Service) handleSyncError(job *models.BangumiSyncJob, err error, now time.Time) {
-	// The shared Bangumi limiter freezes on 429 / transport failures. Requeue
-	// without burning an attempt: the job is not broken, the whole process is
-	// waiting out a cooldown.
+func (s *Service) handleSyncError(job *models.BangumiSyncJob, err error) {
+	// Backoff starts at failure, not when a potentially long job was claimed.
+	now := time.Now()
+	if isPermanent(err) {
+		s.finishJob(job, err, now, true)
+		return
+	}
+	var ae *APIError
+	var ne net.Error
+	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) {
+		// Includes timeouts while reading a response body after RoundTrip.
+		bgmlimit.OnError(err)
+	}
+	if bgmlimit.CurrentHealth().State == "offline" {
+		// Keep the row due. The shared gate blocks claims until a probe succeeds,
+		// including an early manual probe or a restart before the next check.
+		s.pauseJob(job, err, now, 0)
+		return
+	}
 	if delay, ok := bgmlimit.RetryAfter(err); ok && delay > 0 {
 		s.pauseJob(job, err, now, delay)
 		return
 	}
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Status == http.StatusTooManyRequests {
-		delay := bgmlimit.CooldownRemaining()
-		if delay <= 0 {
-			delay = bgmlimit.DefaultCooldown
-		}
-		s.pauseJob(job, err, now, delay)
+	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &ae) && (ae.Status == 408 || ae.Status == 429 || ae.Status >= 500)) {
+		s.pauseJob(job, err, now, max(bgmlimit.DefaultCooldown, bgmlimit.CooldownRemaining()))
 		return
 	}
-	permanent := isPermanent(err)
-	s.finishJob(job, err, now, permanent)
+	s.retryJob(job, err, now)
 }
 
 // pauseJob returns a job to pending without counting the attempt as failed.
 func (s *Service) pauseJob(job *models.BangumiSyncJob, err error, now time.Time, delay time.Duration) {
-	if delay < time.Second {
-		delay = time.Second
-	}
 	job.Status = jobPending
 	job.LastError = err.Error()
 	job.NextAttemptAt = now.Add(delay)
+	if bgmlimit.CurrentHealth().State == "offline" {
+		job.NextAttemptAt = now
+	}
 	job.UpdatedAt = now
 	_ = s.Store.UpdateBangumiSyncJob(job)
 }

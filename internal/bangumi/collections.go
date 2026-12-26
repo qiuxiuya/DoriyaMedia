@@ -12,20 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"doriyamedia/internal/bgmlimit"
 	"doriyamedia/internal/models"
 )
 
-const (
-	maxCollectionsLimit = 50
-	// 收藏页首次请求要访问 api.bgm.tv，接口慢时一次要几十秒。成功结果保留
-	// 一段时间：新鲜期内直接复用，过期后在远端失败时仍可兜底展示上次内容。
-	collectionsCacheTTL = 5 * time.Minute
-)
-
-type collectionsCacheEntry struct {
-	page    *models.BangumiCollectionsPage
-	expires time.Time
-}
+const maxCollectionsLimit = 50
 
 var (
 	// ErrInvalidCollectionsQuery lets the HTTP layer distinguish bad paging
@@ -73,11 +64,27 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 	page.Nickname = account.Nickname
 	page.AvatarURL = account.AvatarURL
 
-	cacheKey := fmt.Sprintf("%d|%d|%d|%d|%d", userID, account.Generation, collectionType, offset, limit)
+	cacheKey := fmt.Sprintf("%d|%d|%d|%d|%d", account.Generation, account.ConnectedAt.UnixNano(), collectionType, offset, limit)
+	var cached *models.BangumiCollectionsPage
 	if !refresh {
-		if cached := s.cachedCollections(cacheKey); cached != nil {
+		cached = s.Store.CachedBangumiPage(userID, cacheKey)
+		if cached != nil && !cached.Stale {
+			if err := s.applyUnsynced(userID, cached); err != nil {
+				return nil, err
+			}
 			return cached, nil
 		}
+	} else if bgmlimit.CurrentHealth().State == "offline" {
+		s.ProbeNow()
+	}
+	if bgmlimit.CurrentHealth().State == "offline" {
+		if cached != nil {
+			if err := s.applyUnsynced(userID, cached); err != nil {
+				return nil, err
+			}
+			return cached, nil
+		}
+		return nil, fmt.Errorf("%w: 正在自动探测，请稍后再试", ErrCollectionsUpstream)
 	}
 
 	token, legacy, err := s.decryptUserToken(account.UserID, account.TokenEnc)
@@ -87,7 +94,7 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 	if legacy {
 		s.migrateLegacyToken(account, token)
 	}
-	ctx, cancel := context.WithTimeout(ctx, bgmAPITimeout)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	started := time.Now()
 	remote, err := s.clientFor(token).Collections(ctx, account.Username, collectionType, offset, limit)
@@ -95,11 +102,12 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 		log.Printf("Bangumi 收藏请求失败 user=%s api=%s use_proxy=%v 耗时=%s: %s",
 			account.Username, s.Cfg.BGM.APIBase, s.Cfg.BGM.UseProxy,
 			time.Since(started).Round(time.Millisecond), describeCollectionsError(err))
-		if !refresh {
-			if stale := s.staleCollections(cacheKey); stale != nil {
-				log.Printf("Bangumi 收藏请求失败，先展示缓存页 user=%s offset=%d", account.Username, offset)
-				return stale, nil
+		var apiErr *APIError
+		if cached != nil && (!errors.As(err, &apiErr) || apiErr.Status == 408 || apiErr.Status == 429 || apiErr.Status >= 500) {
+			if cacheErr := s.applyUnsynced(userID, cached); cacheErr != nil {
+				return nil, cacheErr
 			}
+			return cached, nil
 		}
 		return nil, sanitizeCollectionsError(err)
 	}
@@ -157,65 +165,30 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 	if refresh {
 		// Drop pages from the previous pull so other filters or offsets do not
 		// keep serving older ep_status after an explicit refresh.
-		s.invalidateCollections(userID)
+		_ = s.Store.ExpireBangumiPages(userID)
 	}
-	s.memoCollections(cacheKey, page)
+	if err := s.applyUnsynced(userID, page); err != nil {
+		return nil, err
+	}
+	if err := s.Store.CacheBangumiPage(account, cacheKey, page); err != nil {
+		log.Printf("Bangumi 收藏缓存写入失败: %v", err)
+	}
 	return page, nil
 }
 
-func (s *Service) cachedCollections(key string) *models.BangumiCollectionsPage {
-	s.collMu.Lock()
-	defer s.collMu.Unlock()
-	entry, ok := s.collMemo[key]
-	if !ok || time.Now().After(entry.expires) {
-		return nil
+func (s *Service) applyUnsynced(userID int64, page *models.BangumiCollectionsPage) error {
+	ids := make([]int, 0, len(page.Items))
+	for _, item := range page.Items {
+		ids = append(ids, item.SubjectID)
 	}
-	return entry.page
-}
-
-// staleCollections returns the last successful page even after its fresh TTL,
-// so a transient upstream timeout does not wipe out the whole poster wall.
-func (s *Service) staleCollections(key string) *models.BangumiCollectionsPage {
-	s.collMu.Lock()
-	defer s.collMu.Unlock()
-	entry, ok := s.collMemo[key]
-	if !ok || time.Since(entry.expires) > 30*time.Minute {
-		return nil
+	unsynced, err := s.Store.BangumiUnsyncedSubjects(userID, ids)
+	if err != nil {
+		return fmt.Errorf("读取 Bangumi 同步队列失败: %w", err)
 	}
-	return entry.page
-}
-
-func (s *Service) memoCollections(key string, page *models.BangumiCollectionsPage) {
-	s.collMu.Lock()
-	defer s.collMu.Unlock()
-	if s.collMemo == nil {
-		s.collMemo = map[string]collectionsCacheEntry{}
+	for i := range page.Items {
+		page.Items[i].Unsynced = unsynced[page.Items[i].SubjectID]
 	}
-	if len(s.collMemo) >= 64 {
-		cutoff := time.Now().Add(-30 * time.Minute)
-		for k, entry := range s.collMemo {
-			if entry.expires.Before(cutoff) {
-				delete(s.collMemo, k)
-			}
-		}
-		if len(s.collMemo) >= 64 {
-			s.collMemo = map[string]collectionsCacheEntry{}
-		}
-	}
-	s.collMemo[key] = collectionsCacheEntry{page: page, expires: time.Now().Add(collectionsCacheTTL)}
-}
-
-// invalidateCollections drops a viewer's cached pages after a remote progress
-// write, so the next poster-wall load reflects the new ep_status.
-func (s *Service) invalidateCollections(userID int64) {
-	prefix := fmt.Sprintf("%d|", userID)
-	s.collMu.Lock()
-	defer s.collMu.Unlock()
-	for key := range s.collMemo {
-		if strings.HasPrefix(key, prefix) {
-			delete(s.collMemo, key)
-		}
-	}
+	return nil
 }
 
 func sanitizeCollectionsError(err error) error {

@@ -55,7 +55,7 @@ const meta = computed(() => [year.value, score.value ? `★ ${score.value}` : ''
     v-bind="linkAttrs"
     class="bgm-card"
     :style="{ '--i': index }"
-    :aria-label="`${title}，${progressText}${local ? '，媒体库可播放' : '，媒体库未收录'}`"
+    :aria-label="`${title}，${progressText}${local ? '' : '，未收录'}${item.unsynced ? '，未同步' : ''}`"
   >
     <div class="art">
       <SmartImage
@@ -67,10 +67,16 @@ const meta = computed(() => [year.value, score.value ? `★ ${score.value}` : ''
       <div class="shade"></div>
 
       <span class="status" :class="status.tone">{{ status.text }}</span>
-      <span class="source" :class="{ local }">
-        <AppIcon :name="local ? 'play' : 'external'" :size="11" :filled="local" />
-        {{ local ? '媒体库' : '未收录' }}
-      </span>
+      <div class="source-tags">
+        <span v-if="!local" class="source missing">
+          <AppIcon name="external" :size="11" />
+          未收录
+        </span>
+        <span v-if="item.unsynced" class="source unsynced">
+          <AppIcon name="refresh" :size="11" />
+          未同步
+        </span>
+      </div>
 
       <div class="watch">
         <div class="watch-row">
@@ -143,8 +149,17 @@ const meta = computed(() => [year.value, score.value ? `★ ${score.value}` : ''
 .status.wish { color: #a8d6ff; border-color: rgba(108, 182, 255, 0.34); background: rgba(16, 42, 66, 0.8); }
 .status.hold { color: #e4c38c; border-color: rgba(218, 174, 104, 0.32); background: rgba(55, 43, 23, 0.82); }
 .status.drop { color: #d4b8b8; border-color: rgba(196, 140, 140, 0.28); background: rgba(52, 29, 29, 0.82); }
-.source { right: 9px; color: var(--text-3); }
-.source.local { color: #fff; border-color: rgba(255, 255, 255, 0.24); background: rgba(240, 169, 46, 0.86); color: #211500; }
+.source-tags {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.source { position: static; color: var(--text-3); }
+.source.missing { color: var(--text-3); }
+.source.unsynced { color: #ffd27b; border-color: rgba(240, 169, 46, 0.42); background: rgba(62, 42, 13, 0.88); }
 .watch {
   position: absolute;
   left: 12px;
@@ -216,10 +231,11 @@ const meta = computed(() => [year.value, score.value ? `★ ${score.value}` : ''
     padding: 0 7px;
   }
   .status { left: 7px; }
-  .source { right: 7px; }
+  .source-tags { top: 7px; right: 7px; gap: 4px; }
   .watch { left: 9px; right: 9px; bottom: 8px; }
 }
 @media (max-width: 430px) {
-  .source { font-size: 0; gap: 0; width: 23px; justify-content: center; padding: 0; }
+  .source { font-size: 9px; gap: 3px; height: 20px; padding: 0 5px; }
+  .source-tags { gap: 3px; }
 }
 </style>

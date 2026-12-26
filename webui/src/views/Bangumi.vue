@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import AppIcon from '../components/AppIcon.vue'
 import BangumiCard from '../components/BangumiCard.vue'
@@ -31,6 +31,8 @@ const loadingMore = ref(false)
 const pulling = ref(false)
 const error = ref('')
 const settingsOpen = ref(false)
+const stale = ref(false)
+let recoveryTimer
 let requestSeq = 0
 
 const filterLabel = computed(() => filters.find((f) => f.value === activeFilter.value)?.label || '在看')
@@ -64,6 +66,7 @@ async function load({ append = false, refresh = false } = {}) {
       avatar_url: safe.avatar_url || '',
     }
     connected.value = data?.connected ?? !!safe.username
+    stale.value = !!data?.stale || (append && stale.value)
 
     const incoming = Array.isArray(data?.items) ? data.items : []
     if (append) {
@@ -105,6 +108,20 @@ function chooseFilter(value) {
   if (activeFilter.value !== value) activeFilter.value = value
 }
 
+// Poll only the local status while waiting. The server owns all API probes.
+watch(() => stale.value || !!error.value, (waiting) => {
+  clearInterval(recoveryTimer)
+  if (!waiting) return
+  recoveryTimer = setInterval(async () => {
+    if (document.hidden || loading.value || loadingMore.value || settingsOpen.value) return
+    const seq = requestSeq
+    try {
+      const status = await api.get('/api/bangumi/account')
+      if (seq === requestSeq && status.api_state !== 'offline' && (stale.value || error.value)) await load()
+    } catch { /* The next poll can retry the local status. */ }
+  }, 30000)
+})
+onBeforeUnmount(() => { clearInterval(recoveryTimer); requestSeq++ })
 watch(activeFilter, () => load())
 watch(settingsOpen, (open, wasOpen) => {
   if (wasOpen && !open) load()
@@ -114,6 +131,7 @@ onMounted(load)
 
 <template>
   <div class="page bangumi-page">
+    <p v-if="stale && !error" role="status" class="tiny mt-4">Bangumi 暂时不可用，正在显示上次的收藏缓存。恢复后将自动更新。</p>
     <div v-if="error && connected" class="flash err mt-4">
       <AppIcon name="alert" :size="16" />
       <span>{{ error }}</span>
@@ -124,7 +142,7 @@ onMounted(load)
       <div class="loading-head">
         <div class="sk line" style="width:260px;height:24px"></div>
         <div class="sk line mt-3" style="width:170px;height:11px"></div>
-        <p class="tiny mt-3">正在从 Bangumi 读取收藏，接口响应较慢时首次加载可能需要几十秒…</p>
+        <p class="tiny mt-3">正在读取 Bangumi 收藏…</p>
       </div>
       <SkeletonGrid :count="14" />
     </template>
@@ -136,6 +154,7 @@ onMounted(load)
         title="暂时无法读取 Bangumi 收藏"
         text="可能是 Bangumi 或网络暂时不可用,请稍后重试。"
       >
+        <button class="btn" @click="settingsOpen = true">追番设置</button>
         <button class="btn" @click="load()">
           <AppIcon name="refresh" :size="15" /> 重新读取
         </button>
