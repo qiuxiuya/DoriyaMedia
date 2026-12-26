@@ -366,7 +366,7 @@ async function disconnectBangumi() {
         </section>
 
         <section v-if="!autoLoading" class="bgm-auto">
-          <div class="label-row"><AppIcon name="heart" :size="15" /> 收藏同步到「在看」</div>
+          <div class="label-row"><AppIcon name="heart" :size="15" /> 收藏同步到 Bangumi</div>
           <label class="bgm-switch">
             <input
               type="checkbox"
@@ -376,7 +376,7 @@ async function disconnectBangumi() {
             />
             <span>
               本地收藏/取消收藏时同步 Bangumi 收藏状态
-              <small>收藏时加入「在看」，取消收藏时从「在看」移除；已看完的条目会归到「看过」。Emby 收藏操作同样生效。</small>
+              <small>收藏时加入「在看」，未看完时取消收藏会移到「抛弃」；已看完的条目会归到「看过」。Emby 收藏操作同样生效。</small>
             </span>
           </label>
           <p v-if="!autoPrefs.editable" class="tiny dim">收藏同步是服务器全局设置，仅管理员可修改。</p>

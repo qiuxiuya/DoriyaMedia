@@ -43,7 +43,7 @@ func (s *Server) embyFavorite(w http.ResponseWriter, r *http.Request, u *models.
 		return
 	}
 	// Both directions enqueue: the worker reconciles Bangumi with the current
-	// local favorite/watch state, so unstarring removes 在看 (or sets 看过).
+	// local favorite/watch state, so unstarring moves 在看 to 抛弃 (or sets 看过).
 	s.enqueueBangumiFavorite(u, target.ID)
 	writeJSON(w, 200, s.embyItem(item, u, r)["UserData"])
 }

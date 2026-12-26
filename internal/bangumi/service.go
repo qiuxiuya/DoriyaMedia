@@ -808,8 +808,8 @@ func (s *Service) favoriteTargets(ctx context.Context, title *models.Item, fallb
 //   - Finished locally (film played or all main episodes watched): 看过, even
 //     when the local favorite was removed.
 //   - Favorited and unfinished: 在看, preserving an existing 看过.
-//   - Unfavorited and unfinished: remove from 在看 only; other collection
-//     states (看过/想看/搁置/抛弃) are left untouched.
+//   - Unfavorited and unfinished: move 在看 to 抛弃; other collection states
+//     (看过/想看/搁置/抛弃) are left untouched.
 func (s *Service) syncFavoriteState(ctx context.Context, client *Client, userID, fileID int64, username string, subjectID int) error {
 	if s.Cfg != nil && !s.Cfg.BGM.FavoriteMarkWatching {
 		return nil
@@ -856,7 +856,7 @@ func (s *Service) syncFavoriteState(ctx context.Context, client *Client, userID,
 		if st == nil || st.Type != CollectionDoing {
 			continue
 		}
-		if err := client.DeleteCollection(ctx, t.subjectID); err != nil {
+		if err := client.SetCollectionType(ctx, t.subjectID, CollectionDrop); err != nil {
 			return err
 		}
 	}

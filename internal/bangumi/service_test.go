@@ -579,7 +579,6 @@ func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
 	var mu sync.Mutex
 	collectionType := 0 // 0 means the collection is absent (404)
 	postedType := 0
-	deletedPath := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -601,9 +600,6 @@ func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			postedType = body.Type
 			_ = json.NewEncoder(w).Encode(map[string]any{})
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/collection/"):
-			deletedPath = r.URL.Path
-			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}
@@ -622,7 +618,7 @@ func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
 	if err := s.Store.SetFavorite(u.ID, watchedShow.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	collectionType, postedType, deletedPath = 0, 0, ""
+	collectionType, postedType = 0, 0
 	if err := s.EnqueueFavorite(u.ID, watchedShow.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -631,21 +627,33 @@ func TestFavoriteStateSyncsCompletionAndUnfavorite(t *testing.T) {
 		t.Fatalf("favorite completed show set type %d, want 看过(2)", postedType)
 	}
 
-	// Unfavoriting an unfinished title removes it from 在看.
-	collectionType, postedType, deletedPath = CollectionDoing, 0, ""
+	// Unfavoriting an unfinished title moves it from 在看 to 抛弃.
+	collectionType, postedType = CollectionDoing, 0
 	if err := s.EnqueueFavorite(u.ID, unfinishedShow.ID); err != nil {
 		t.Fatal(err)
 	}
 	process()
-	if deletedPath != "/collection/200" {
-		t.Fatalf("unfavorite did not remove 在看: delete=%q type=%d", deletedPath, postedType)
+	if postedType != CollectionDrop {
+		t.Fatalf("unfavorite unfinished show set type %d, want 抛弃(5)", postedType)
+	}
+
+	// Unfavoriting an unfinished title leaves other existing states untouched.
+	for _, state := range []int{CollectionWish, CollectionOnHold, CollectionDone, CollectionDrop} {
+		collectionType, postedType = state, 0
+		if err := s.EnqueueFavorite(u.ID, unfinishedShow.ID); err != nil {
+			t.Fatal(err)
+		}
+		process()
+		if postedType != 0 {
+			t.Fatalf("unfavorite changed existing state %d to %d", state, postedType)
+		}
 	}
 
 	// Unfavoriting a finished title moves it to 看过.
 	if err := s.Store.ClearFavoriteTree(u.ID, watchedShow.ID); err != nil {
 		t.Fatal(err)
 	}
-	collectionType, postedType, deletedPath = CollectionDoing, 0, ""
+	collectionType, postedType = CollectionDoing, 0
 	if err := s.EnqueueFavorite(u.ID, watchedShow.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -718,7 +726,6 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 	var mu sync.Mutex
 	types := map[int]int{}
 	posted := map[int]int{}
-	deleted := []int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -744,11 +751,6 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 			types[id] = body.Type
 			posted[id] = body.Type
 			_ = json.NewEncoder(w).Encode(map[string]any{})
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/collection/"):
-			id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/collection/"))
-			deleted = append(deleted, id)
-			delete(types, id)
-			_, _ = w.Write([]byte(`{"code":200}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/subjects/300/subjects":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 400, "type": 2, "relation": "续集"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/subjects/100/subjects":
@@ -770,17 +772,6 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		posted = map[int]int{}
-		deleted = nil
-	}
-	hasDeleted := func(id int) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, got := range deleted {
-			if got == id {
-				return true
-			}
-		}
-		return false
 	}
 	postedType := func(id int) int {
 		mu.Lock()
@@ -788,14 +779,15 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 		return posted[id]
 	}
 
-	// Unfavoriting a two-season show removes both bound subjects still in 在看.
+	// Unfavoriting a two-season show moves both bound subjects still in 在看
+	// to 抛弃.
 	types[100], types[200] = CollectionDoing, CollectionDoing
 	if err := s.EnqueueFavorite(u.ID, boundShow.ID); err != nil {
 		t.Fatal(err)
 	}
 	process()
-	if !hasDeleted(100) || !hasDeleted(200) {
-		t.Fatalf("unfavorite deleted subjects = %v, want 100 and 200", deleted)
+	if postedType(100) != CollectionDrop || postedType(200) != CollectionDrop {
+		t.Fatalf("unfavorite posted types = %v, want both 抛弃(5)", posted)
 	}
 
 	// Favoriting it marks both subjects 在看.
@@ -811,8 +803,8 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 		t.Fatalf("favorite posted types = %v, want both 在看", posted)
 	}
 
-	// A finished second season goes to 看过 while the unfinished first season is
-	// removed from 在看.
+	// A finished season goes to 看过 while the unfinished season moves from 在看
+	// to 抛弃.
 	reset()
 	if err := s.Store.ClearFavoriteTree(u.ID, boundShow.ID); err != nil {
 		t.Fatal(err)
@@ -831,8 +823,8 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 	if postedType(200) != CollectionDone {
 		t.Fatalf("finished season subject type = %d, want 看过(2)", postedType(200))
 	}
-	if !hasDeleted(100) || hasDeleted(200) {
-		t.Fatalf("unfavorite deleted subjects = %v, want only 100", deleted)
+	if postedType(100) != CollectionDrop {
+		t.Fatalf("unfinished season subject type = %d, want 抛弃(5)", postedType(100))
 	}
 
 	// A later season with no own id resolves through the sequel chain.
@@ -842,8 +834,8 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 	process()
-	if !hasDeleted(300) || !hasDeleted(400) {
-		t.Fatalf("sequel unfavorite deleted subjects = %v, want 300 and 400", deleted)
+	if postedType(300) != CollectionDrop || postedType(400) != CollectionDrop {
+		t.Fatalf("sequel unfavorite posted type = %d, want 抛弃(5)", postedType(300))
 	}
 
 	// A title whose own row has no bgm id is still synced when a season carries one.
@@ -853,8 +845,8 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 	process()
-	if !hasDeleted(500) {
-		t.Fatalf("season-only unfavorite deleted subjects = %v, want 500", deleted)
+	if postedType(500) != CollectionDrop {
+		t.Fatalf("season-only unfavorite posted type = %d, want 抛弃(5)", postedType(500))
 	}
 }
 

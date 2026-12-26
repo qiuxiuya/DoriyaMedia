@@ -173,7 +173,7 @@ onMounted(load)
         <div class="toolbar-actions">
           <a
             class="bangumi-link"
-            :href="`https://bgm.tv/user/${account?.username || ''}/collections`"
+            :href="`https://bgm.tv/anime/list/${account?.username || ''}`"
             target="_blank"
             rel="noopener noreferrer"
           >
