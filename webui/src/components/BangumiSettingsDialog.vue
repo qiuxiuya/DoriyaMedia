@@ -298,7 +298,7 @@ async function disconnectBangumi() {
 
             <div class="bgm-actions">
               <button class="btn sm" :disabled="bgmBusy || !bgm.sync_enabled" @click="backfillBangumi">
-                <AppIcon name="history" :size="14" /> 补同步已看完剧集
+                <AppIcon name="history" :size="14" /> 同步已看
               </button>
               <button class="btn ghost sm" :disabled="bgmBusy" @click="bgmShowToken = !bgmShowToken">
                 <AppIcon name="lock" :size="14" /> {{ bgmShowToken ? '取消更换' : '更换令牌' }}

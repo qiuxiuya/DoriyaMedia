@@ -219,9 +219,12 @@ func TestPrepareEpisodeCollectionStates(t *testing.T) {
 	ctx := context.Background()
 
 	// 想看 -> 在看
-	skip, err := s.prepareEpisodeCollection(ctx, client, "alice", 100)
+	st, skip, err := s.prepareEpisodeCollection(ctx, client, "alice", 100)
 	if err != nil || skip {
 		t.Fatalf("wish state: skip=%v err=%v", skip, err)
+	}
+	if st == nil || st.EpStatus != 3 || st.Type != CollectionWish {
+		t.Fatalf("wish state returned %+v, want the remote state with ep_status 3", st)
 	}
 	if !hasCall(calls, "POST /v0/users/-/collections/100") || !hasCall(calls, "set=3") {
 		t.Fatalf("wish state did not move to 在看: %v", calls)
@@ -230,9 +233,12 @@ func TestPrepareEpisodeCollectionStates(t *testing.T) {
 	// 看过 -> skip entire write
 	calls = nil
 	collectionType = CollectionDone
-	skip, err = s.prepareEpisodeCollection(ctx, client, "alice", 100)
+	st, skip, err = s.prepareEpisodeCollection(ctx, client, "alice", 100)
 	if err != nil || !skip {
 		t.Fatalf("done state: skip=%v err=%v", skip, err)
+	}
+	if st == nil || st.Type != CollectionDone {
+		t.Fatalf("done state returned %+v, want 看过", st)
 	}
 	if len(calls) != 1 {
 		t.Fatalf("done state made unexpected writes: %v", calls)
@@ -241,9 +247,12 @@ func TestPrepareEpisodeCollectionStates(t *testing.T) {
 	// 404 -> create 在看
 	calls = nil
 	status = http.StatusNotFound
-	skip, err = s.prepareEpisodeCollection(ctx, client, "alice", 100)
+	st, skip, err = s.prepareEpisodeCollection(ctx, client, "alice", 100)
 	if err != nil || skip {
 		t.Fatalf("missing state: skip=%v err=%v", skip, err)
+	}
+	if st != nil {
+		t.Fatalf("missing state returned %+v, want nil", st)
 	}
 	if !hasCall(calls, "set=3") {
 		t.Fatalf("missing state did not create 在看: %v", calls)
@@ -847,6 +856,255 @@ func TestFavoriteStateReconcilesEverySeasonSubject(t *testing.T) {
 	process()
 	if postedType(500) != CollectionDrop {
 		t.Fatalf("season-only unfavorite posted type = %d, want 抛弃(5)", postedType(500))
+	}
+}
+
+func TestProcessOneSkipsEpisodeAlreadyMarked(t *testing.T) {
+	bgmlimit.ResetForTest()
+	s, _ := newTestServiceWithDB(t)
+	s.Cfg.BGM.AnimeAutoComplete = false
+	u := addUserAndAccount(t, s, "alice")
+
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/users/alice/collections/100":
+			// 在看，Bangumi 已标记到第 5 集。
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": CollectionDoing, "ep_status": 5,
+				"subject": map[string]any{"id": 100, "eps": 12},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": 555, "type": 0, "ep": 5, "sort": 5, "name": "第5话"},
+				},
+				"total": 1,
+			})
+		case r.Method == http.MethodPatch:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s.Cfg.BGM.APIBase = srv.URL
+
+	show := &models.Item{Type: "show", Name: "show", BGMID: 100}
+	src := &models.Source{Name: "local", Type: "local", Config: `{"root":"/tmp"}`}
+	if err := s.Store.CreateSource(src); err != nil {
+		t.Fatal(err)
+	}
+	lib := &models.Library{Name: "test", Type: "series", SourceID: src.ID, Path: "/", Providers: `["bgm"]`}
+	if err := s.Store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	show.LibraryID = lib.ID
+	if err := s.Store.InsertItem(show); err != nil {
+		t.Fatal(err)
+	}
+	season := &models.Item{LibraryID: lib.ID, Type: "season", Name: "第 1 季", ParentID: &show.ID, Season: 1}
+	if err := s.Store.InsertItem(season); err != nil {
+		t.Fatal(err)
+	}
+	ep := &models.Item{LibraryID: lib.ID, Type: "episode", Name: "第 5 集", ParentID: &season.ID, Season: 1, Episode: 5, SourceEpisode: 5}
+	if err := s.Store.InsertItem(ep); err != nil {
+		t.Fatal(err)
+	}
+	f := &models.MediaFile{ItemID: ep.ID, SourceID: src.ID, Path: "/tmp/e5.mkv", Size: 1, MTime: 1}
+	fileID, err := s.Store.UpsertFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.SaveProgress(&models.Progress{
+		UserID: u.ID, FileID: fileID, ItemID: ep.ID,
+		Position: 100, Duration: 100, Played: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueWatched(u.ID, fileID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	more, err := s.processOne(context.Background())
+	if err != nil || !more {
+		t.Fatalf("processOne: more=%v err=%v", more, err)
+	}
+	if hasCall(calls, "PATCH /v0/users/-/collections/100/episodes") {
+		t.Fatalf("already watched episode was patched again: %v", calls)
+	}
+	var done int
+	if err := s.Store.DB.QueryRow(`SELECT COUNT(*) FROM bangumi_sync_jobs WHERE user_id=? AND status='done'`, u.ID).Scan(&done); err != nil {
+		t.Fatal(err)
+	}
+	if done != 1 {
+		t.Fatalf("done jobs = %d, want 1", done)
+	}
+}
+
+func TestProcessOneSkipReusesCollectionStateForAutoComplete(t *testing.T) {
+	bgmlimit.ResetForTest()
+	s, _ := newTestServiceWithDB(t)
+	s.Cfg.BGM.AnimeAutoComplete = true
+	u := addUserAndAccount(t, s, "alice")
+
+	var mu sync.Mutex
+	collectionReads := 0
+	postedType := 0
+	patchCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/users/alice/collections/100":
+			collectionReads++
+			// 在看且全部 12 集都已标记。
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": CollectionDoing, "ep_status": 12,
+				"subject": map[string]any{"id": 100, "eps": 12},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": 555, "type": 0, "ep": 5, "sort": 5, "name": "第5话"},
+				},
+				"total": 1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/users/-/collections/100":
+			var body struct {
+				Type int `json:"type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postedType = body.Type
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodPatch:
+			patchCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s.Cfg.BGM.APIBase = srv.URL
+
+	show := &models.Item{Type: "show", Name: "show", BGMID: 100}
+	src := &models.Source{Name: "local", Type: "local", Config: `{"root":"/tmp"}`}
+	if err := s.Store.CreateSource(src); err != nil {
+		t.Fatal(err)
+	}
+	lib := &models.Library{Name: "test", Type: "series", SourceID: src.ID, Path: "/", Providers: `["bgm"]`}
+	if err := s.Store.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	show.LibraryID = lib.ID
+	if err := s.Store.InsertItem(show); err != nil {
+		t.Fatal(err)
+	}
+	season := &models.Item{LibraryID: lib.ID, Type: "season", Name: "第 1 季", ParentID: &show.ID, Season: 1}
+	if err := s.Store.InsertItem(season); err != nil {
+		t.Fatal(err)
+	}
+	ep := &models.Item{LibraryID: lib.ID, Type: "episode", Name: "第 5 集", ParentID: &season.ID, Season: 1, Episode: 5, SourceEpisode: 5}
+	if err := s.Store.InsertItem(ep); err != nil {
+		t.Fatal(err)
+	}
+	f := &models.MediaFile{ItemID: ep.ID, SourceID: src.ID, Path: "/tmp/e5.mkv", Size: 1, MTime: 1}
+	fileID, err := s.Store.UpsertFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.SaveProgress(&models.Progress{
+		UserID: u.ID, FileID: fileID, ItemID: ep.ID,
+		Position: 100, Duration: 100, Played: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueWatched(u.ID, fileID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := s.processOne(context.Background()); err != nil {
+		t.Fatalf("processOne: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if patchCalls != 0 {
+		t.Fatalf("already watched episode was patched %d times", patchCalls)
+	}
+	if postedType != CollectionDone {
+		t.Fatalf("auto-complete posted type %d, want 看过(2)", postedType)
+	}
+	if collectionReads != 1 {
+		t.Fatalf("collection was read %d times, want one read reused for the skip and archive", collectionReads)
+	}
+}
+
+func TestCollectionsRefreshBypassesCache(t *testing.T) {
+	bgmlimit.ResetForTest()
+	s, _ := newTestServiceWithDB(t)
+	u := addUserAndAccount(t, s, "alice")
+
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		epStatus := requests
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total": 1, "limit": 50, "offset": 0,
+			"data": []map[string]any{{
+				"subject_id": 100, "type": CollectionDoing, "ep_status": epStatus,
+				"subject": map[string]any{"id": 100, "name": "Show", "eps": 12},
+			}},
+		})
+	}))
+	defer srv.Close()
+	s.clientFor = func(token string) *Client {
+		return NewClient(token, srv.URL, srv.Client())
+	}
+	ctx := context.Background()
+	requestCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return requests
+	}
+
+	first, err := s.Collections(ctx, u.ID, 3, 0, 50, false)
+	if err != nil {
+		t.Fatalf("Collections: %v", err)
+	}
+	if len(first.Items) != 1 || first.Items[0].EpStatus != 1 {
+		t.Fatalf("first page = %+v", first.Items)
+	}
+	second, err := s.Collections(ctx, u.ID, 3, 0, 50, false)
+	if err != nil {
+		t.Fatalf("Collections cached: %v", err)
+	}
+	if second.Items[0].EpStatus != 1 || requestCount() != 1 {
+		t.Fatalf("cached page ep_status=%d requests=%d, want 1 cached without a new upstream call",
+			second.Items[0].EpStatus, requestCount())
+	}
+	refreshed, err := s.Collections(ctx, u.ID, 3, 0, 50, true)
+	if err != nil {
+		t.Fatalf("Collections refresh: %v", err)
+	}
+	if refreshed.Items[0].EpStatus != 2 || requestCount() != 2 {
+		t.Fatalf("refreshed page ep_status=%d requests=%d, want fresh ep_status 2",
+			refreshed.Items[0].EpStatus, requestCount())
+	}
+	after, err := s.Collections(ctx, u.ID, 3, 0, 50, false)
+	if err != nil {
+		t.Fatalf("Collections after refresh: %v", err)
+	}
+	if after.Items[0].EpStatus != 2 || requestCount() != 2 {
+		t.Fatalf("page after refresh ep_status=%d requests=%d, want the refreshed cache",
+			after.Items[0].EpStatus, requestCount())
 	}
 }
 

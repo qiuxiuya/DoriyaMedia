@@ -6,6 +6,7 @@ import BangumiCard from '../components/BangumiCard.vue'
 import BangumiSettingsDialog from '../components/BangumiSettingsDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import SkeletonGrid from '../components/SkeletonGrid.vue'
+import { toast } from '../toast.js'
 
 const PAGE_SIZE = 50
 
@@ -27,6 +28,7 @@ const connected = ref(false)
 const initialized = ref(false)
 const loading = ref(true)
 const loadingMore = ref(false)
+const pulling = ref(false)
 const error = ref('')
 const settingsOpen = ref(false)
 let requestSeq = 0
@@ -34,7 +36,7 @@ let requestSeq = 0
 const filterLabel = computed(() => filters.find((f) => f.value === activeFilter.value)?.label || '在看')
 const shownCount = computed(() => items.value.length)
 
-async function load({ append = false } = {}) {
+async function load({ append = false, refresh = false } = {}) {
   if (append && (loadingMore.value || !hasMore.value)) return
 
   const seq = append ? requestSeq : ++requestSeq
@@ -51,6 +53,7 @@ async function load({ append = false } = {}) {
       offset: String(append ? offset.value : 0),
       limit: String(PAGE_SIZE),
     })
+    if (refresh) q.set('refresh', '1')
     const data = await api.get(`/api/bangumi/collections?${q}`)
     if (seq !== requestSeq) return
 
@@ -84,6 +87,17 @@ async function load({ append = false } = {}) {
       loading.value = false
       loadingMore.value = false
     }
+  }
+}
+
+async function pull() {
+  if (loading.value || loadingMore.value || pulling.value) return
+  pulling.value = true
+  try {
+    await load({ refresh: true })
+    if (!error.value) toast.ok('已从 Bangumi 拉取最新收藏')
+  } finally {
+    pulling.value = false
   }
 }
 
@@ -179,6 +193,15 @@ onMounted(load)
           >
             在 Bangumi 打开 <AppIcon name="external" :size="12" />
           </a>
+          <button
+            class="btn sm pull-btn"
+            title="从 Bangumi 拉取最新收藏（跳过缓存）"
+            :disabled="loading || loadingMore || pulling"
+            @click="pull"
+          >
+            <AppIcon name="refresh" :size="14" :class="{ spin: loading }" />
+            {{ loading ? '拉取中…' : '拉取' }}
+          </button>
           <button class="icon-btn round" title="刷新收藏" :disabled="loading" @click="load()">
             <AppIcon name="refresh" :size="17" :class="{ spin: loading }" />
           </button>
@@ -328,6 +351,14 @@ onMounted(load)
   box-shadow: 0 5px 16px rgba(240, 169, 46, 0.2);
 }
 .toolbar-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.pull-btn {
+  height: 34px;
+  margin-right: 4px;
+  padding: 0 11px;
+  gap: 5px;
+  font-size: var(--fs-12);
+  white-space: nowrap;
+}
 .bangumi-link {
   display: inline-flex;
   align-items: center;
@@ -374,6 +405,7 @@ onMounted(load)
     padding: 7px;
   }
   .filter-chip { height: 32px; padding: 0 13px; }
+  .pull-btn { height: 32px; padding: 0 9px; }
   .toolbar-actions .icon-btn { width: 32px; height: 32px; }
   .result-head { margin-top: var(--sp-2); }
   .bgm-grid { gap: 24px 12px; }

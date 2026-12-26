@@ -663,12 +663,21 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 	// The collection state is handled before the episode write: a series the
 	// viewer already marks 看过 must not be turned back into 在看, and 想看 /
 	// 搁置 have to move to 在看 before Bangumi accepts an episode check.
-	skip, err := s.prepareEpisodeCollection(ctx, client, a.Username, subjectID)
+	st, skip, err := s.prepareEpisodeCollection(ctx, client, a.Username, subjectID)
 	if err != nil {
 		s.handleSyncError(job, err, now)
 		return true, nil
 	}
 	if skip {
+		return true, s.completeJob(job, now)
+	}
+	// The collection read already carries ep_status. When Bangumi is at or past
+	// this episode and the local progress is finished too, the episode check
+	// would be a duplicate write, so skip the PATCH instead of repeating it.
+	if episodeAlreadyMarked(st, episodeNumber) && s.localEpisodePlayed(job.UserID, job.FileID) {
+		// The state already read above is fresh, so auto-archive can reuse it
+		// instead of spending another GET on the same subject.
+		s.autoCompleteEpisodeState(ctx, client, subjectID, st)
 		return true, s.completeJob(job, now)
 	}
 	if err := client.MarkWatched(ctx, subjectID, []int{episodeID}); err != nil {
@@ -680,24 +689,46 @@ func (s *Service) processOne(parent context.Context) (bool, error) {
 }
 
 // prepareEpisodeCollection moves a subject to 在看 (creating the collection
-// when absent) and reports whether the episode should be skipped because the
-// whole subject is already 看过.
-func (s *Service) prepareEpisodeCollection(ctx context.Context, client *Client, username string, subjectID int) (skip bool, err error) {
-	st, err := client.SubjectCollection(ctx, username, subjectID)
+// when absent) and returns the remote state plus whether the episode should be
+// skipped because the whole subject is already 看过.
+func (s *Service) prepareEpisodeCollection(ctx context.Context, client *Client, username string, subjectID int) (st *SubjectCollection, skip bool, err error) {
+	st, err = client.SubjectCollection(ctx, username, subjectID)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if st == nil {
-		return false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
+		return nil, false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
 	}
 	switch st.Type {
 	case CollectionDone:
-		return true, nil
+		return st, true, nil
 	case CollectionWish, CollectionOnHold, 0:
-		return false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
+		return st, false, client.SetCollectionType(ctx, subjectID, CollectionDoing)
 	default:
-		return false, nil
+		return st, false, nil
 	}
+}
+
+// episodeAlreadyMarked reports whether Bangumi's ep_status already covers this
+// episode. ep_status is how many main episodes the viewer has marked, so a
+// value at or above the local episode number means the remote write would be a
+// duplicate.
+func episodeAlreadyMarked(st *SubjectCollection, episodeNumber int) bool {
+	return st != nil && episodeNumber > 0 && st.EpStatus >= episodeNumber
+}
+
+// localEpisodePlayed reports whether the job's file is finished locally. The
+// queue normally only holds finished progress, but a job can outlive a progress
+// reset; skipping the remote write must only happen when both sides agree.
+func (s *Service) localEpisodePlayed(userID, fileID int64) bool {
+	p, err := s.Store.ProgressForFile(userID, fileID)
+	if err != nil || p == nil {
+		return false
+	}
+	if p.Played {
+		return true
+	}
+	return p.Duration > 0 && p.Position >= p.Duration*0.9
 }
 
 // maybeAutoCompleteEpisode archives a series as 看过 once every main episode
@@ -708,7 +739,19 @@ func (s *Service) maybeAutoCompleteEpisode(ctx context.Context, client *Client, 
 		return
 	}
 	st, err := client.SubjectCollection(ctx, username, subjectID)
-	if err != nil || st == nil || st.Type == CollectionDone {
+	if err != nil {
+		return
+	}
+	s.autoCompleteEpisodeState(ctx, client, subjectID, st)
+}
+
+// autoCompleteEpisodeState archives a series using a collection state that was
+// already fetched, avoiding an extra request when the worker already has it.
+func (s *Service) autoCompleteEpisodeState(ctx context.Context, client *Client, subjectID int, st *SubjectCollection) {
+	if s.Cfg == nil || !s.Cfg.BGM.AnimeAutoComplete {
+		return
+	}
+	if st == nil || st.Type == CollectionDone {
 		return
 	}
 	total := st.TotalEpisodes()

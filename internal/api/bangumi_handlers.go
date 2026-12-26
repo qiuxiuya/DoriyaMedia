@@ -143,12 +143,12 @@ func (s *Server) handleBangumiBackfill(w http.ResponseWriter, r *http.Request, u
 }
 
 func (s *Server) handleBangumiCollections(w http.ResponseWriter, r *http.Request, user *models.User) {
-	collectionType, offset, limit, err := bangumiCollectionParams(r)
+	collectionType, offset, limit, refresh, err := bangumiCollectionParams(r)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
-	page, err := s.BangumiSync.Collections(r.Context(), user.ID, collectionType, offset, limit)
+	page, err := s.BangumiSync.Collections(r.Context(), user.ID, collectionType, offset, limit, refresh)
 	if err != nil {
 		if errors.Is(err, bangumi.ErrInvalidCollectionsQuery) {
 			fail(w, 400, "Bangumi 收藏分页参数无效")
@@ -171,21 +171,29 @@ func (s *Server) handleBangumiCollections(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 200, page)
 }
 
-func bangumiCollectionParams(r *http.Request) (collectionType, offset, limit int, err error) {
+func bangumiCollectionParams(r *http.Request) (collectionType, offset, limit int, refresh bool, err error) {
 	q := r.URL.Query()
 	collectionType, err = parseBangumiQueryInt(q.Get("type"), 0)
 	if err != nil || collectionType < 0 || collectionType > 5 {
-		return 0, 0, 0, fmt.Errorf("type 必须是 0 到 5 之间的整数")
+		return 0, 0, 0, false, fmt.Errorf("type 必须是 0 到 5 之间的整数")
 	}
 	offset, err = parseBangumiQueryInt(q.Get("offset"), 0)
 	if err != nil || offset < 0 {
-		return 0, 0, 0, fmt.Errorf("offset 必须是非负整数")
+		return 0, 0, 0, false, fmt.Errorf("offset 必须是非负整数")
 	}
 	limit, err = parseBangumiQueryInt(q.Get("limit"), 50)
 	if err != nil || limit < 1 || limit > 50 {
-		return 0, 0, 0, fmt.Errorf("limit 必须是 1 到 50 之间的整数")
+		return 0, 0, 0, false, fmt.Errorf("limit 必须是 1 到 50 之间的整数")
 	}
-	return collectionType, offset, limit, nil
+	switch strings.ToLower(strings.TrimSpace(q.Get("refresh"))) {
+	case "", "0", "false":
+		refresh = false
+	case "1", "true":
+		refresh = true
+	default:
+		return 0, 0, 0, false, fmt.Errorf("refresh 必须是布尔值")
+	}
+	return collectionType, offset, limit, refresh, nil
 }
 
 func parseBangumiQueryInt(raw string, fallback int) (int, error) {

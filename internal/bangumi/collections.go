@@ -42,7 +42,10 @@ var (
 
 // Collections returns the caller's own anime collection page plus local media
 // matches. An unbound local account is a successful empty page, not an error.
-func (s *Service) Collections(ctx context.Context, userID int64, collectionType, offset, limit int) (*models.BangumiCollectionsPage, error) {
+// When refresh is true the cache is bypassed and the caller's cached pages are
+// replaced by the fresh upstream result, so an explicit "拉取" always reaches
+// Bangumi instead of showing a recent cached page.
+func (s *Service) Collections(ctx context.Context, userID int64, collectionType, offset, limit int, refresh bool) (*models.BangumiCollectionsPage, error) {
 	if collectionType < 0 || collectionType > 5 {
 		return nil, fmt.Errorf("%w: type 必须在 0 到 5 之间", ErrInvalidCollectionsQuery)
 	}
@@ -71,8 +74,10 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 	page.AvatarURL = account.AvatarURL
 
 	cacheKey := fmt.Sprintf("%d|%d|%d|%d|%d", userID, account.Generation, collectionType, offset, limit)
-	if cached := s.cachedCollections(cacheKey); cached != nil {
-		return cached, nil
+	if !refresh {
+		if cached := s.cachedCollections(cacheKey); cached != nil {
+			return cached, nil
+		}
 	}
 
 	token, legacy, err := s.decryptUserToken(account.UserID, account.TokenEnc)
@@ -90,9 +95,11 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 		log.Printf("Bangumi 收藏请求失败 user=%s api=%s use_proxy=%v 耗时=%s: %s",
 			account.Username, s.Cfg.BGM.APIBase, s.Cfg.BGM.UseProxy,
 			time.Since(started).Round(time.Millisecond), describeCollectionsError(err))
-		if stale := s.staleCollections(cacheKey); stale != nil {
-			log.Printf("Bangumi 收藏请求失败，先展示缓存页 user=%s offset=%d", account.Username, offset)
-			return stale, nil
+		if !refresh {
+			if stale := s.staleCollections(cacheKey); stale != nil {
+				log.Printf("Bangumi 收藏请求失败，先展示缓存页 user=%s offset=%d", account.Username, offset)
+				return stale, nil
+			}
 		}
 		return nil, sanitizeCollectionsError(err)
 	}
@@ -147,6 +154,11 @@ func (s *Service) Collections(ctx context.Context, userID int64, collectionType,
 	}
 	page.Total = max(remote.Total, 0)
 	page.HasMore = offset+len(remote.Data) < page.Total
+	if refresh {
+		// Drop pages from the previous pull so other filters or offsets do not
+		// keep serving older ep_status after an explicit refresh.
+		s.invalidateCollections(userID)
+	}
 	s.memoCollections(cacheKey, page)
 	return page, nil
 }
